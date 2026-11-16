@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+# rocksy — управление Rocksy Shell (оболочкой для driftwm на quickshell).
+#
+# Конфиг лежит в ~/.config/quickshell/roksi/shell.qml. Запускать нужно
+# именно через путь к нему: quickshell сам подхватывает только
+# ~/.config/quickshell/shell.qml как 'default', а наш конфиг лежит в
+# подкаталоге и без --path не находится.
+#
+#   rocksy              — запустить (с защитой от второго экземпляра)
+#   rocksy --force      — убить запущенную и запустить заново (в этом терминале)
+#   rocksy check        — проверить конфиг, ничего не запуская
+#   rocksy reload       — перезапустить работающий шелл (фоном, с логом)
+#   rocksy stop         — остановить
+#   rocksy clipboard    — открыть/закрыть историю буфера
+#   rocksy emoji        — открыть/закрыть эмодзи-пикер
+#   rocksy launcher     — открыть/закрыть пикер приложений
+#   rocksy colorpicker  — открыть пикер цвета
+#   rocksy screenshot   — скриншот области (левая — файл+буфер, Esc/пкм — отмена)
+#   rocksy record       — старт/стоп записи экрана
+
+set -uo pipefail
+
+CFG="$HOME/.config/quickshell/roksi/shell.qml"
+# Свежесобранный quickshell под Qt 6.12 (без sudo в систему): если бинарь
+# есть — используем его, иначе системный из PATH. Перекрыть: QUICKSHELL_BIN.
+QS_BIN="${QUICKSHELL_BIN:-$HOME/src/quickshell-build/build/src/quickshell}"
+[ -x "$QS_BIN" ] || QS_BIN="quickshell"
+BIN="$HOME/.local/bin"
+LOG="$HOME/.cache/roksi/shell.log"
+
+# Внуки quickshell (subscribe, tail, line…) переживают его смерть (reparent
+# на init) и копятся при каждом рестарте/остановке. Чистим ТОЛЬКО когда сам
+# шелл не запущен — иначе убьём живые процессы. Узнаём по точной командной
+# строке (pkill исключает сам себя); свой шелл не совпадёт, т.к. его
+# командная строка — путь скрипта. Два прохода: сначала родители, потом
+# переродившиеся дети. clipd (systemd-юнит) НЕ трогаем — это демон, не сирота.
+clean_orphans() {
+    pgrep -x quickshell >/dev/null && return 0
+    local pass
+    for pass in 1 2; do
+        pkill -f -TERM "driftwm msg subscribe --json" 2>/dev/null
+        pkill -f -TERM "oxide msg subscribe --json" 2>/dev/null
+        pkill -f -TERM "jq --unbuffered.*layout_short" 2>/dev/null
+        pkill -f -TERM "tail -n +1 -F $HOME/.cache/roksi/signals.log" 2>/dev/null
+        pkill -f -TERM "/\.local/bin/driftshell-(line|apps|state|hold)" 2>/dev/null
+        pkill -f -TERM "driftshell-recent list" 2>/dev/null
+        sleep 0.6
+    done || true
+    # SIGTERM этим помощникам часто заблокирован (маска унаследована от
+    # quickshell) — они stateless, поэтому добиваем без церемоний. Иначе
+    # каждый reload оставляет жить driftshell-state и его подписчика IPC.
+    pkill -9 -f "/\.local/bin/driftshell-(line|apps|state|hold)" 2>/dev/null
+    pkill -9 -f "oxide msg subscribe --json" 2>/dev/null
+    pkill -9 -f "driftwm msg subscribe --json" 2>/dev/null
+    pkill -9 -f "jq --unbuffered.*layout_short" 2>/dev/null
+    pkill -9 -f "tail -n +1 -F $HOME/.cache/roksi/signals.log" 2>/dev/null
+    pkill -9 -f "driftshell-recent list" 2>/dev/null
+}
+
+stop_shell() {
+    if pgrep -x quickshell >/dev/null; then
+        pkill -x quickshell && echo "Rocksy Shell остановлен"
+        # quickshell иногда держит SIGTERM заблокированным (SigBlk) и не
+        # выходит — ждём пару секунд и добиваем: состояние живёт в
+        # композиторе, терять шеллу нечего.
+        local i
+        for i in 1 2 3 4 5 6 7 8; do
+            pgrep -x quickshell >/dev/null || break
+            sleep 0.25
+        done
+        if pgrep -x quickshell >/dev/null; then
+            pkill -9 -x quickshell
+            sleep 0.2
+        fi
+    fi
+    clean_orphans
+}
+
+# Защита от гонки при загрузке: два одновременных запуска (автостарт +
+# ручной, двойной автостарт) разминутся с -n и дадут два шелла. Лок —
+# каталог-замок с pid владельца: в отличие от flock он НЕ привязан к fd и
+# не наследуется процессами шелла (иначе лок залипал бы на всю его жизнь,
+# и любой следующий rocksy решил бы, что «запуск уже идёт»).
+LOCKDIR="$HOME/.cache/roksi/start.lock.d"
+# Живой pid из замка — ещё не доказательство: номера переиспользуются (был
+# случай, когда pid старого шелла стал TID'ом oxide, и rocksy навсегда
+# решил, что «запуск уже идёт»). Владелец — только наш скрипт (до exec)
+# или quickshell (после exec); чужой cmdline = замок протух.
+lock_owner_is_ours() {
+    local cmd
+    cmd=$(tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null) || return 1
+    case "$cmd" in
+        *quickshell*|*rocksy*|*roksi/shell.qml*) return 0 ;;
+    esac
+    return 1
+}
+take_start_lock() {
+    mkdir -p "$HOME/.cache/roksi"
+    if mkdir "$LOCKDIR" 2>/dev/null; then
+        echo $$ > "$LOCKDIR/pid"
+        return 0
+    fi
+    local opid
+    opid=$(cat "$LOCKDIR/pid" 2>/dev/null || true)
+    if [ -n "$opid" ] && kill -0 "$opid" 2>/dev/null && lock_owner_is_ours "$opid"; then
+        echo "запуск уже идёт, выхожу" >&2
+        exit 0
+    fi
+    rm -rf "$LOCKDIR"                       # владелец умер — забираем
+    mkdir "$LOCKDIR" 2>/dev/null || { echo "запуск уже идёт, выхожу" >&2; exit 0; }
+    echo $$ > "$LOCKDIR/pid"
+}
+# Снимаем только СВОЙ замок (владелец == текущий pid): чужой (живой шелл)
+# трогать нельзя. При exec в шелл trap не срабатывает — замок остаётся как
+# pid-файл шелла и переиспользуется следующей проверкой liveness.
+release_start_lock() {
+    local opid
+    opid=$(cat "$LOCKDIR/pid" 2>/dev/null || true)
+    [ -n "$opid" ] && [ "$opid" = "$$" ] && rm -rf "$LOCKDIR"
+}
+trap release_start_lock EXIT
+
+check_cfg() {
+    # Оффлайн-проверка: ловит ошибки типов и синтаксиса. Останавливается
+    # на "No PanelWindow backend loaded" — это означает, что QML разобран
+    # целиком и ошибок нет (у offscreen просто нет layer-shell). Поэтому
+    # эта пара строк — успех, а не повод возвращать 255, как раньше.
+    local runtime out
+    runtime=$(mktemp -d); chmod 700 "$runtime"
+    out=$(QT_QPA_PLATFORM=offscreen XDG_RUNTIME_DIR="$runtime" \
+        "$QS_BIN" -p "$CFG" 2>&1 \
+        | sed 's/\x1b\[[0-9;]*m//g' \
+        | grep -E "caused by|Failed to load")
+    rm -rf "$runtime"
+    if [ -z "$out" ] || ! printf '%s\n' "$out" \
+            | grep -qvE 'No PanelWindow backend loaded|Failed to load configuration'; then
+        echo "конфиг OK (QML разобран; offscreen без layer-shell)"
+        exit 0
+    fi
+    printf '%s\n' "$out"
+    exit 1
+}
+
+case "${1:-}" in
+    check|--check)
+        check_cfg
+        ;;
+    reload)
+        [ -f "$CFG" ] || { echo "нет конфига: $CFG" >&2; exit 1; }
+        # Сначала гасим текущий шелл: он держит замок старта, пока жив.
+        stop_shell
+        take_start_lock
+        mkdir -p "$(dirname "$LOG")"
+        setsid -f "$QS_BIN" -n -p "$CFG" >"$LOG" 2>&1
+        echo "Rocksy Shell перезапущен (лог: $LOG)"
+        exit 0
+        ;;
+    stop|--stop)
+        stop_shell
+        exit 0
+        ;;
+    --force)
+        [ -f "$CFG" ] || { echo "нет конфига: $CFG" >&2; exit 1; }
+        stop_shell
+        take_start_lock
+        # -n: выйти, если экземпляр этого конфига уже запущен — иначе второй
+        # процесс создаст вторую панель поверх первой.
+        exec "$QS_BIN" -n -p "$CFG"
+        ;;
+    -h|--help|help)
+        grep '^#' "$0" | sed 's/^# \?//'
+        exit 0
+        ;;
+    clipboard|emoji|launcher|settings|ai)
+        "$BIN/driftshell-signal" "$1"
+        exit 0
+        ;;
+    colorpicker)
+        # сигнал шелла называется коротко "color" (см. shell.qml)
+        "$BIN/driftshell-signal" color
+        ;;
+    screenshot)
+        exec "$BIN/driftshell-shot"
+        ;;
+    record)
+        exec "$BIN/driftshell-record"
+        ;;
+    "")
+        ;;
+    *)
+        echo "неизвестная команда: $1 (см. rocksy --help)" >&2
+        exit 1
+        ;;
+esac
+
+[ -f "$CFG" ] || { echo "нет конфига: $CFG" >&2; exit 1; }
+
+# Шелл уже поднят — второй не нужен, иначе две панели поверх друг друга.
+if pgrep -x quickshell >/dev/null; then
+    echo "Rocksy Shell уже запущен (перезапустить: rocksy reload)" >&2
+    exit 0
+fi
+
+take_start_lock
+clean_orphans
+
+# -n: выйти, если экземпляр этого конфига уже запущен — иначе второй
+# процесс создаст вторую панель поверх первой.
+exec "$QS_BIN" -n -p "$CFG"

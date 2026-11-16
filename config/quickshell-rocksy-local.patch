@@ -1,0 +1,263 @@
+diff --git a/src/wayland/wlr_layershell/surface.cpp b/src/wayland/wlr_layershell/surface.cpp
+index 0b0e7d7..2a0129c 100644
+--- a/src/wayland/wlr_layershell/surface.cpp
++++ b/src/wayland/wlr_layershell/surface.cpp
+@@ -5,21 +5,26 @@
+ 
+ #include <private/qhighdpiscaling_p.h>
+ #include <private/qwaylanddisplay_p.h>
++#include <private/qwaylandintegration_p.h>
+ #include <private/qwaylandscreen_p.h>
+ #include <private/qwaylandshellsurface_p.h>
+ #include <private/qwaylandsurface_p.h>
+ #include <private/qwaylandwindow_p.h>
+ #include <qlogging.h>
++#include <qpoint.h>
+ #include <qrect.h>
++#include <qregion.h>
+ #include <qsize.h>
+ #include <qtversionchecks.h>
+ #include <qtypes.h>
+ #include <qvariant.h>
+ #include <qwayland-wlr-layer-shell-unstable-v1.h>
+ #include <qwindow.h>
++#include <wayland-client-protocol.h>
+ #include <wayland-xdg-shell-client-protocol.h>
+ 
+ #include "../../window/panelinterface.hpp"
++#include "../../window/proxywindow.hpp"
+ #include "shell_integration.hpp"
+ #include "wlr_layershell.hpp"
+ 
+@@ -201,7 +206,20 @@ void LayerSurface::zwlr_layer_surface_v1_configure(quint32 serial, quint32 width
+ 	}
+ }
+ 
+-void LayerSurface::zwlr_layer_surface_v1_closed() { this->window()->window()->close(); }
++void LayerSurface::zwlr_layer_surface_v1_closed() {
++	auto* window = this->window()->window();
++
++	// A layer surface is closed by the compositor when its output goes away.
++	// Tell the panel before QWindow::close() tears the backing window down, so
++	// it can recreate itself once a real output returns.
++	if (auto* proxied = qobject_cast<ProxiedWindow*>(window)) {
++		if (auto* layer = qobject_cast<WlrLayershell*>(proxied->proxy())) {
++			layer->onCompositorClosed();
++		}
++	}
++
++	window->close();
++}
+ 
+ bool LayerSurface::isExposed() const { return this->configured; }
+ 
+@@ -244,6 +262,23 @@ void LayerSurface::commit() {
+ 		this->set_keyboard_interactivity(toWaylandKeyboardFocus(p.keyboardFocus));
+ 	}
+ 
++	if (p.passthrough != c.passthrough) {
++		// ROCKSY: пустой input region = клики идут мимо видимого окна.
++		// Обе стороны явные (NULL трактуется неоднозначно): пусто vs весь размер.
++		static const auto* waylandIntegration = QtWaylandClient::QWaylandIntegration::instance();
++		auto*              display              = waylandIntegration->display();
++		auto*              wlsurface            = this->window()->waylandSurface()->object();
++		if (p.passthrough) {
++			auto* empty = display->createRegion(QRegion());
++			wl_surface_set_input_region(wlsurface, empty);
++			wl_region_destroy(empty); // NOLINT(misc-include-cleaner)
++		} else {
++			auto* full = display->createRegion(QRegion(QRect(QPoint(0, 0), this->size)));
++			wl_surface_set_input_region(wlsurface, full);
++			wl_region_destroy(full); // NOLINT(misc-include-cleaner)
++		}
++	}
++
+ 	c = p;
+ }
+ 
+diff --git a/src/wayland/wlr_layershell/surface.hpp b/src/wayland/wlr_layershell/surface.hpp
+index d782d71..8f44b95 100644
+--- a/src/wayland/wlr_layershell/surface.hpp
++++ b/src/wayland/wlr_layershell/surface.hpp
+@@ -22,6 +22,8 @@ struct LayerSurfaceState {
+ 	WlrLayer::Enum layer = WlrLayer::Top;
+ 	qint32 exclusiveZone = 0;
+ 	WlrKeyboardFocus::Enum keyboardFocus = WlrKeyboardFocus::None;
++	// ROCKSY: сквозной ввод — пустой input region (окно видно, клики идут мимо).
++	bool passthrough = false;
+ 
+ 	bool compositorPickesScreen = true;
+ 	QString mNamespace = "quickshell";
+diff --git a/src/wayland/wlr_layershell/wlr_layershell.cpp b/src/wayland/wlr_layershell/wlr_layershell.cpp
+index d675925..782ad0e 100644
+--- a/src/wayland/wlr_layershell/wlr_layershell.cpp
++++ b/src/wayland/wlr_layershell/wlr_layershell.cpp
+@@ -1,12 +1,17 @@
+ #include "wlr_layershell.hpp"
+ 
++#include <qguiapplication.h>
+ #include <qlogging.h>
+ #include <qnamespace.h>
+ #include <qobject.h>
+ #include <qqmllist.h>
+ #include <qquickitem.h>
++#include <qscreen.h>
++#include <qtimer.h>
+ #include <qtypes.h>
+ 
++#include <private/qwaylandscreen_p.h>
++
+ #include "../../core/qmlscreen.hpp"
+ #include "../../window/panelinterface.hpp"
+ #include "../../window/proxywindow.hpp"
+@@ -131,6 +136,68 @@ void WlrLayershell::setScreen(QuickshellScreenInfo* screen) {
+ 	this->ProxyWindowBase::setScreen(screen);
+ }
+ 
++void WlrLayershell::setVisible(bool visible) {
++	// The user hiding a panel while no output is attached must not be undone
++	// by the restore below when an output returns.
++	if (!visible) this->restoreAfterScreenAdded = false;
++	this->ProxyWindowBase::setVisible(visible);
++}
++
++namespace {
++bool hasRealWaylandOutput() {
++	for (auto* screen: QGuiApplication::screens()) {
++		auto* waylandScreen = dynamic_cast<QtWaylandClient::QWaylandScreen*>(screen->handle());
++		if (waylandScreen != nullptr && waylandScreen->output() != nullptr) return true;
++	}
++
++	return false;
++}
++} // namespace
++
++void WlrLayershell::onCompositorClosed() {
++	// zwlr_layer_surface_v1.closed means the compositor tore the surface down
++	// because its output disappeared (or was never there). Qt and Quickshell
++	// respond by closing the QWindow, which flips the QML `visible` property to
++	// false and, for layer surfaces, deletes the backing window. Nothing would
++	// ever create it again when the monitor comes back, so the bar stayed gone
++	// after a monitor power cycle.
++	//
++	// Remember that this panel should be visible and rebuild it once a real
++	// (non-placeholder) screen is available. Hidden transient panels are not
++	// touched: mVisible is false for them.
++	if (!this->mVisible) return;
++	this->restoreAfterScreenAdded = true;
++	qInfo() << "Layer surface" << this->ns()
++	        << "closed by the compositor; will restore on an available output";
++	if (this->restoreHooksInstalled) return;
++	this->restoreHooksInstalled = true;
++
++	auto* app = static_cast<QGuiApplication*>(QCoreApplication::instance()); // NOLINT
++	QObject::connect(app, &QGuiApplication::screenAdded, this, [this](QScreen*) {
++		this->maybeRestoreLayer();
++	});
++	QObject::connect(app, &QGuiApplication::screenRemoved, this, [this](QScreen*) {
++		this->maybeRestoreLayer();
++	});
++}
++
++void WlrLayershell::maybeRestoreLayer() {
++	if (!this->restoreAfterScreenAdded) return;
++	if (!hasRealWaylandOutput()) return;
++
++	// Let Qt finish wiring the new screen up (and let the old one finish
++	// disappearing) before the layer surface is created, so it targets a real
++	// output instead of the placeholder screen.
++	QTimer::singleShot(100, this, [this] {
++		if (!this->restoreAfterScreenAdded) return;
++		if (!hasRealWaylandOutput()) return;
++
++		this->restoreAfterScreenAdded = false;
++		qInfo() << "Restoring layer surface" << this->ns() << "after output hotplug";
++		this->setVisible(true);
++	});
++}
++
+ void WlrLayershell::onStateChanged() { this->schedulePolish(); }
+ 
+ bool WlrLayershell::aboveWindows() const { return this->layer() > WlrLayer::Bottom; }
+@@ -153,6 +220,7 @@ LayerSurfaceState WlrLayershell::computeState() const {
+ 	    .layer = this->bLayer,
+ 	    .exclusiveZone = this->bcExclusiveZone,
+ 	    .keyboardFocus = this->bKeyboardFocus,
++	    .passthrough = this->bPassthrough,
+ 	    .compositorPickesScreen = this->compositorPicksScreen,
+ 	    .mNamespace = this->bNamespace,
+ 	};
+diff --git a/src/wayland/wlr_layershell/wlr_layershell.hpp b/src/wayland/wlr_layershell/wlr_layershell.hpp
+index 0f5617f..7f9d820 100644
+--- a/src/wayland/wlr_layershell/wlr_layershell.hpp
++++ b/src/wayland/wlr_layershell/wlr_layershell.hpp
+@@ -113,6 +113,8 @@ class WlrLayershell: public ProxyWindowBase {
+ 	QSDOC_HIDE Q_PROPERTY(Margins margins READ margins WRITE setMargins NOTIFY marginsChanged);
+ 	QSDOC_HIDE Q_PROPERTY(bool aboveWindows READ aboveWindows WRITE setAboveWindows NOTIFY layerChanged);
+ 	QSDOC_HIDE Q_PROPERTY(bool focusable READ focusable WRITE setFocusable NOTIFY keyboardFocusChanged);
++	// ROCKSY: сквозной ввод (видимое окно не ест мышь). См. LayerSurfaceState::passthrough.
++	QSDOC_HIDE Q_PROPERTY(bool passthrough READ passthrough WRITE setPassthrough NOTIFY passthroughChanged);
+ 	QML_ATTACHED(WlrLayershell);
+ 	QML_ELEMENT;
+ 	// clang-format on
+@@ -131,6 +133,12 @@ public:
+ 	void trySetHeight(qint32 implicitHeight) override;
+ 
+ 	void setScreen(QuickshellScreenInfo* screen) override;
++	void setVisible(bool visible) override;
++
++	// The compositor sent zwlr_layer_surface_v1.closed. Unlike the user hiding
++	// the window, this is not a request to stay hidden: recreate the surface
++	// when a real output returns.
++	void onCompositorClosed();
+ 
+ 	[[nodiscard]] WlrLayer::Enum layer() const { return this->bLayer; }
+ 	void setLayer(WlrLayer::Enum layer) { this->bLayer = layer; }
+@@ -164,6 +172,9 @@ public:
+ 	[[nodiscard]] bool focusable() const;
+ 	void setFocusable(bool focusable);
+ 
++	[[nodiscard]] bool passthrough() const { return this->bPassthrough; }
++	void setPassthrough(bool passthrough) { this->bPassthrough = passthrough; }
++
+ 	static WlrLayershell* qmlAttachedProperties(QObject* object);
+ 
+ signals:
+@@ -174,6 +185,7 @@ signals:
+ 	QSDOC_HIDE void exclusiveZoneChanged();
+ 	QSDOC_HIDE void exclusionModeChanged();
+ 	QSDOC_HIDE void marginsChanged();
++	QSDOC_HIDE void passthroughChanged();
+ 
+ private slots:
+ 	void updateAutoExclusion();
+@@ -184,9 +196,12 @@ private:
+ 
+ 	void connectBridge(LayerSurfaceBridge* bridge);
+ 	void onStateChanged();
++	void maybeRestoreLayer();
+ 
+ 	bool compositorPicksScreen = true;
+ 	LayerSurfaceBridge* bridge = nullptr;
++	bool restoreAfterScreenAdded = false;
++	bool restoreHooksInstalled = false;
+ 
+ 	// clang-format off
+ 	Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(WlrLayershell, WlrLayer::Enum, bLayer, WlrLayer::Top, &WlrLayershell::layerChanged);
+@@ -195,6 +210,7 @@ private:
+ 	Q_OBJECT_BINDABLE_PROPERTY(WlrLayershell, Margins, bMargins, &WlrLayershell::marginsChanged);
+ 	Q_OBJECT_BINDABLE_PROPERTY(WlrLayershell, qint32, bExclusiveZone, &WlrLayershell::exclusiveZoneChanged);
+ 	Q_OBJECT_BINDABLE_PROPERTY(WlrLayershell, WlrKeyboardFocus::Enum, bKeyboardFocus, &WlrLayershell::keyboardFocusChanged);
++	Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(WlrLayershell, bool, bPassthrough, false, &WlrLayershell::passthroughChanged);
+ 	Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(WlrLayershell, ExclusionMode::Enum, bExclusionMode, ExclusionMode::Auto, &WlrLayershell::exclusionModeChanged);
+ 	Q_OBJECT_BINDABLE_PROPERTY(WlrLayershell, qint32, bcExclusiveZone);
+ 	Q_OBJECT_BINDABLE_PROPERTY(WlrLayershell, Qt::Edge, bcExclusionEdge);
+@@ -204,7 +220,7 @@ private:
+ 	QS_BINDING_SUBSCRIBE_METHOD(WlrLayershell, bMargins, onStateChanged, onValueChanged);
+ 	QS_BINDING_SUBSCRIBE_METHOD(WlrLayershell, bcExclusiveZone, onStateChanged, onValueChanged);
+ 	QS_BINDING_SUBSCRIBE_METHOD(WlrLayershell, bKeyboardFocus, onStateChanged, onValueChanged);
+-	// clang-format on
++	QS_BINDING_SUBSCRIBE_METHOD(WlrLayershell, bPassthrough, onStateChanged, onValueChanged);	// clang-format on
+ };
+ 
+ class WaylandPanelInterface: public PanelWindowInterface {
