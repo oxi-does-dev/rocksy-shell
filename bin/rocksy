@@ -1,39 +1,56 @@
 #!/usr/bin/env bash
-# rocksy — управление Rocksy Shell (оболочкой для driftwm на quickshell).
+# rocksy — управление Rocksy Shell (оболочкой для driftwm/oxide на quickshell).
 #
-# Конфиг лежит в ~/.config/quickshell/roksi/shell.qml. Запускать нужно
-# именно через путь к нему: quickshell сам подхватывает только
-# ~/.config/quickshell/shell.qml как 'default', а наш конфиг лежит в
-# подкаталоге и без --path не находится.
+# Конфиг по умолчанию: ~/.config/quickshell/roksi/shell.qml.
+# Хелперы: ~/.local/bin/driftshell-* и wm-msg.
 #
 #   rocksy              — запустить (с защитой от второго экземпляра)
 #   rocksy --force      — убить запущенную и запустить заново (в этом терминале)
-#   rocksy check        — проверить конфиг, ничего не запуская
-#   rocksy reload       — перезапустить работающий шелл (фоном, с логом)
+#   rocksy reload       — перезапустить работающий шелл фоном и проверить, что он жив
 #   rocksy stop         — остановить
+#   rocksy status       — что запущено, версия, лог, хелперы, clipd
+#   rocksy check        — проверить конфиг, ничего не запуская
+#   rocksy log [N]      — последние N строк лога (по умолчанию 40)
 #   rocksy clipboard    — открыть/закрыть историю буфера
 #   rocksy emoji        — открыть/закрыть эмодзи-пикер
 #   rocksy launcher     — открыть/закрыть пикер приложений
+#   rocksy settings     — открыть/закрыть настройки
+#   rocksy ai           — открыть/закрыть AI-панель
 #   rocksy colorpicker  — открыть пикер цвета
 #   rocksy screenshot   — скриншот области (левая — файл+буфер, Esc/пкм — отмена)
 #   rocksy record       — старт/стоп записи экрана
+#
+# Переменные: ROCKSY_CONFIG, ROCKSY_LOG, QUICKSHELL_BIN.
 
 set -uo pipefail
 
-CFG="$HOME/.config/quickshell/roksi/shell.qml"
+CFG="${ROCKSY_CONFIG:-$HOME/.config/quickshell/roksi/shell.qml}"
 # Свежесобранный quickshell под Qt 6.12 (без sudo в систему): если бинарь
 # есть — используем его, иначе системный из PATH. Перекрыть: QUICKSHELL_BIN.
 QS_BIN="${QUICKSHELL_BIN:-$HOME/src/quickshell-build/build/src/quickshell}"
-[ -x "$QS_BIN" ] || QS_BIN="quickshell"
+[ -x "$QS_BIN" ] || QS_BIN="$(command -v quickshell 2>/dev/null || true)"
 BIN="$HOME/.local/bin"
-LOG="$HOME/.cache/roksi/shell.log"
+LOG="${ROCKSY_LOG:-$HOME/.cache/roksi/shell.log}"
+LOCKDIR="$HOME/.cache/roksi/start.lock.d"
+
+die() { echo "rocksy: $*" >&2; exit 1; }
+
+# PID'ы именно нашего конфига. Раньше здесь был pgrep -x quickshell: он
+# находил ЛЮБОЙ quickshell (другой конфиг, отладка) и stop/reload убивали
+# чужой шелл. Командная строка quickshell содержит "-p <CFG>".
+shell_pids() {
+    local pid comm
+    for pid in $(pgrep -f -- "-p $CFG" 2>/dev/null); do
+        comm=$(cat "/proc/$pid/comm" 2>/dev/null) || continue
+        [ "$comm" = "quickshell" ] && printf '%s\n' "$pid"
+    done
+}
+shell_running() { [ -n "$(shell_pids)" ]; }
 
 # Внуки quickshell (subscribe, tail, line…) переживают его смерть (reparent
 # на init) и копятся при каждом рестарте/остановке. Чистим ТОЛЬКО когда сам
-# шелл не запущен — иначе убьём живые процессы. Узнаём по точной командной
-# строке (pkill исключает сам себя); свой шелл не совпадёт, т.к. его
-# командная строка — путь скрипта. Два прохода: сначала родители, потом
-# переродившиеся дети. clipd (systemd-юнит) НЕ трогаем — это демон, не сирота.
+# шелл не запущен — иначе убьём живые процессы. Если запущен ЛЮБОЙ чужой
+# quickshell, тоже не трогаем: чужие хелперы нам не принадлежат.
 clean_orphans() {
     pgrep -x quickshell >/dev/null && return 0
     local pass
@@ -47,8 +64,7 @@ clean_orphans() {
         sleep 0.6
     done || true
     # SIGTERM этим помощникам часто заблокирован (маска унаследована от
-    # quickshell) — они stateless, поэтому добиваем без церемоний. Иначе
-    # каждый reload оставляет жить driftshell-state и его подписчика IPC.
+    # quickshell) — они stateless, поэтому добиваем без церемоний.
     pkill -9 -f "/\.local/bin/driftshell-(line|apps|state|hold)" 2>/dev/null
     pkill -9 -f "oxide msg subscribe --json" 2>/dev/null
     pkill -9 -f "driftwm msg subscribe --json" 2>/dev/null
@@ -58,34 +74,38 @@ clean_orphans() {
 }
 
 stop_shell() {
-    if pgrep -x quickshell >/dev/null; then
-        pkill -x quickshell && echo "Rocksy Shell остановлен"
-        # quickshell иногда держит SIGTERM заблокированным (SigBlk) и не
-        # выходит — ждём пару секунд и добиваем: состояние живёт в
-        # композиторе, терять шеллу нечего.
-        local i
-        for i in 1 2 3 4 5 6 7 8; do
-            pgrep -x quickshell >/dev/null || break
-            sleep 0.25
-        done
-        if pgrep -x quickshell >/dev/null; then
-            pkill -9 -x quickshell
-            sleep 0.2
-        fi
+    local pids i
+    pids=$(shell_pids)
+    if [ -z "$pids" ]; then
+        clean_orphans
+        return 0
     fi
+    # shellcheck disable=SC2086
+    kill -TERM $pids 2>/dev/null || true
+    # quickshell иногда держит SIGTERM заблокированным (SigBlk) и не
+    # выходит — ждём пару секунд и добиваем: состояние живёт в
+    # композиторе, терять шеллу нечего.
+    for i in {1..20}; do
+        shell_running || break
+        sleep 0.25
+    done
+    pids=$(shell_pids)
+    if [ -n "$pids" ]; then
+        # shellcheck disable=SC2086
+        kill -KILL $pids 2>/dev/null || true
+        sleep 0.2
+    fi
+    echo "Rocksy Shell остановлен"
     clean_orphans
 }
 
 # Защита от гонки при загрузке: два одновременных запуска (автостарт +
 # ручной, двойной автостарт) разминутся с -n и дадут два шелла. Лок —
 # каталог-замок с pid владельца: в отличие от flock он НЕ привязан к fd и
-# не наследуется процессами шелла (иначе лок залипал бы на всю его жизнь,
-# и любой следующий rocksy решил бы, что «запуск уже идёт»).
-LOCKDIR="$HOME/.cache/roksi/start.lock.d"
-# Живой pid из замка — ещё не доказательство: номера переиспользуются (был
-# случай, когда pid старого шелла стал TID'ом oxide, и rocksy навсегда
-# решил, что «запуск уже идёт»). Владелец — только наш скрипт (до exec)
-# или quickshell (после exec); чужой cmdline = замок протух.
+# не наследуется процессами шелла.
+# Живой pid из замка — ещё не доказательство: номера переиспользуются.
+# Владелец — только наш скрипт (до exec) или quickshell (после exec);
+# чужой cmdline = замок протух.
 lock_owner_is_ours() {
     local cmd
     cmd=$(tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null) || return 1
@@ -120,47 +140,158 @@ release_start_lock() {
 }
 trap release_start_lock EXIT
 
+# Запуск в фоне с проверкой, что процесс реально появился. setsid -f
+# отвязывает шелл от терминала; без проверки reload печатал «перезапущен»
+# даже когда QML падал на старте.
+launch_bg() {
+    [ -x "$QS_BIN" ] || die "нет quickshell: задай QUICKSHELL_BIN или собери его"
+    mkdir -p "$(dirname "$LOG")"
+    : > "$LOG"
+    setsid -f "$QS_BIN" -n -p "$CFG" >"$LOG" 2>&1
+    local i
+    for i in {1..50}; do
+        shell_running && return 0
+        sleep 0.1
+    done
+    return 1
+}
+
 check_cfg() {
+    [ -f "$CFG" ] || { echo "нет конфига: $CFG" >&2; return 1; }
+    [ -x "$QS_BIN" ] || { echo "нет quickshell: $QS_BIN" >&2; return 1; }
     # Оффлайн-проверка: ловит ошибки типов и синтаксиса. Останавливается
     # на "No PanelWindow backend loaded" — это означает, что QML разобран
-    # целиком и ошибок нет (у offscreen просто нет layer-shell). Поэтому
-    # эта пара строк — успех, а не повод возвращать 255, как раньше.
-    local runtime out
-    runtime=$(mktemp -d); chmod 700 "$runtime"
+    # целиком и ошибок нет (у offscreen просто нет layer-shell).
+    local runtime out rc cleaned bad
+    runtime=$(mktemp -d) || return 1
+    chmod 700 "$runtime"
     out=$(QT_QPA_PLATFORM=offscreen XDG_RUNTIME_DIR="$runtime" \
-        "$QS_BIN" -p "$CFG" 2>&1 \
-        | sed 's/\x1b\[[0-9;]*m//g' \
-        | grep -E "caused by|Failed to load")
+        timeout 30 "$QS_BIN" -p "$CFG" 2>&1)
+    rc=$?
     rm -rf "$runtime"
-    if [ -z "$out" ] || ! printf '%s\n' "$out" \
-            | grep -qvE 'No PanelWindow backend loaded|Failed to load configuration'; then
-        echo "конфиг OK (QML разобран; offscreen без layer-shell)"
-        exit 0
+    cleaned=$(printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g')
+    if printf '%s\n' "$cleaned" | grep -q 'system has updated'; then
+        echo "ВНИМАНИЕ: quickshell собран под другую версию Qt — пересобери." >&2
     fi
-    printf '%s\n' "$out"
-    exit 1
+    bad=$(printf '%s\n' "$cleaned" | grep 'caused by' \
+        | grep -v 'No PanelWindow backend loaded' || true)
+    if [ -n "$bad" ]; then
+        printf '%s\n' "$bad" >&2
+        return 1
+    fi
+    if printf '%s\n' "$cleaned" | grep -q 'No PanelWindow backend loaded'; then
+        echo "конфиг OK (QML разобран; offscreen без layer-shell)"
+        return 0
+    fi
+    if [ "$rc" -eq 0 ] || printf '%s\n' "$cleaned" | grep -q 'Configuration Loaded'; then
+        echo "конфиг OK (QML загружен)"
+        return 0
+    fi
+    printf '%s\n' "$cleaned" | tail -n 20 >&2
+    return 1
+}
+
+status() {
+    local pids ver vout errs h missing=0
+    echo "rocksy — статус"
+    printf '  конфиг:      %s\n' "$CFG"
+    printf '  quickshell:  %s\n' "${QS_BIN:-—}"
+    vout=$("$QS_BIN" --version 2>&1 || true)
+    ver=$(printf '%s\n' "$vout" | grep -m1 -i 'quickshell' || true)
+    [ -n "$ver" ] && printf '  версия:      %s\n' "$ver"
+    if printf '%s\n' "$vout" | grep -q 'system has updated'; then
+        printf '  Qt:          ! бинарь собран под старую Qt — нужна пересборка\n'
+    fi
+    pids=$(shell_pids)
+    if [ -n "$pids" ]; then
+        local pid
+        for pid in $pids; do
+            ps -o pid=,rss=,etime=,args= -p "$pid" 2>/dev/null \
+                | sed 's/^ */  шелл:        /'
+        done
+    else
+        printf '  шелл:        не запущен\n'
+    fi
+    if [ -f "$LOG" ]; then
+        errs=$(tail -n 300 "$LOG" 2>/dev/null | grep -cE 'ERROR|Failed to load|TypeError' || true)
+        printf '  лог:         %s (%s байт, ошибок в хвосте: %s)\n' \
+            "$LOG" "$(stat -c %s "$LOG" 2>/dev/null || echo '?')" "$errs"
+    else
+        printf '  лог:         %s (нет файла)\n' "$LOG"
+    fi
+    for h in driftshell-line driftshell-state driftshell-apps driftshell-signal \
+             driftshell-clip driftshell-record driftshell-shot driftshell-pixel \
+             driftshell-recent wm-msg roksi-gamma; do
+        if [ ! -x "$BIN/$h" ]; then
+            printf '  нет:         %s\n' "$BIN/$h"
+            missing=1
+        fi
+    done
+    [ "$missing" -eq 0 ] && printf '  хелперы:     все на месте (%s)\n' "$BIN"
+    if command -v systemctl >/dev/null 2>&1; then
+        printf '  clipd:       %s\n' \
+            "$(systemctl --user is-active driftshell-clipd.service 2>/dev/null || true)"
+    fi
+    if pgrep -x roksi-gamma >/dev/null 2>&1; then
+        printf '  gamma:       pid %s\n' "$(pgrep -x roksi-gamma | tr '\n' ' ' | sed 's/ $//')"
+    else
+        printf '  gamma:       не запущен (поднимется при первом --set)\n'
+    fi
+    printf '  композитор:  %s / %s\n' \
+        "${XDG_CURRENT_DESKTOP:-?}" "${WAYLAND_DISPLAY:-?}"
+}
+
+signal_panel() {
+    [ -x "$BIN/driftshell-signal" ] || die "нет $BIN/driftshell-signal"
+    "$BIN/driftshell-signal" "$1"
+}
+
+usage() {
+    sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 case "${1:-}" in
     check|--check)
         check_cfg
+        exit $?
+        ;;
+    status)
+        status
+        exit 0
+        ;;
+    doctor)
+        check_cfg
+        rc=$?
+        echo
+        status
+        exit $rc
+        ;;
+    log)
+        [ -f "$LOG" ] || die "нет лога: $LOG"
+        case "${2:-40}" in ''|*[!0-9]*) die "log: нужно число строк" ;; esac
+        tail -n "${2:-40}" "$LOG"
+        exit 0
         ;;
     reload)
-        [ -f "$CFG" ] || { echo "нет конфига: $CFG" >&2; exit 1; }
+        [ -f "$CFG" ] || die "нет конфига: $CFG"
         # Сначала гасим текущий шелл: он держит замок старта, пока жив.
         stop_shell
         take_start_lock
-        mkdir -p "$(dirname "$LOG")"
-        setsid -f "$QS_BIN" -n -p "$CFG" >"$LOG" 2>&1
-        echo "Rocksy Shell перезапущен (лог: $LOG)"
-        exit 0
+        if launch_bg; then
+            echo "Rocksy Shell перезапущен (лог: $LOG)"
+            exit 0
+        fi
+        echo "Rocksy Shell не поднялся; последние строки лога:" >&2
+        tail -n 25 "$LOG" >&2 || true
+        exit 1
         ;;
     stop|--stop)
         stop_shell
         exit 0
         ;;
     --force)
-        [ -f "$CFG" ] || { echo "нет конфига: $CFG" >&2; exit 1; }
+        [ -f "$CFG" ] || die "нет конфига: $CFG"
+        [ -x "$QS_BIN" ] || die "нет quickshell: $QS_BIN"
         stop_shell
         take_start_lock
         # -n: выйти, если экземпляр этого конфига уже запущен — иначе второй
@@ -168,21 +299,24 @@ case "${1:-}" in
         exec "$QS_BIN" -n -p "$CFG"
         ;;
     -h|--help|help)
-        grep '^#' "$0" | sed 's/^# \?//'
+        usage
         exit 0
         ;;
     clipboard|emoji|launcher|settings|ai)
-        "$BIN/driftshell-signal" "$1"
+        signal_panel "$1"
         exit 0
         ;;
     colorpicker)
         # сигнал шелла называется коротко "color" (см. shell.qml)
-        "$BIN/driftshell-signal" color
+        signal_panel color
+        exit 0
         ;;
     screenshot)
+        [ -x "$BIN/driftshell-shot" ] || die "нет $BIN/driftshell-shot"
         exec "$BIN/driftshell-shot"
         ;;
     record)
+        [ -x "$BIN/driftshell-record" ] || die "нет $BIN/driftshell-record"
         exec "$BIN/driftshell-record"
         ;;
     "")
@@ -193,10 +327,11 @@ case "${1:-}" in
         ;;
 esac
 
-[ -f "$CFG" ] || { echo "нет конфига: $CFG" >&2; exit 1; }
+[ -f "$CFG" ] || die "нет конфига: $CFG"
+[ -x "$QS_BIN" ] || die "нет quickshell: $QS_BIN (см. QUICKSHELL_BIN)"
 
 # Шелл уже поднят — второй не нужен, иначе две панели поверх друг друга.
-if pgrep -x quickshell >/dev/null; then
+if shell_running; then
     echo "Rocksy Shell уже запущен (перезапустить: rocksy reload)" >&2
     exit 0
 fi

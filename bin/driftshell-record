@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Переключатель записи экрана (wf-recorder).
+# Первое нажатие — старт, второе — стоп. Состояние для бара лежит в
+# ~/.cache/roksi/recording (0/1), его читает driftshell-line.
+#
+# Стоп идёт через SIGINT: wf-recorder по нему финализирует mp4, по SIGKILL
+# файл остался бы битым. Файлы падают в ~/Videos/rec-<дата>.mp4, только
+# видео (без звука — микрофон/системный звук сюда добавлять отдельной
+# опцией, если понадобится).
+
+set -uo pipefail
+
+DIR="$HOME/.cache/roksi"
+PIDF="$DIR/recorder.pid"
+STATE="$DIR/recording"
+mkdir -p "$DIR" "$HOME/Videos"
+
+# PID-файл — не доказательство: номер переиспользуется. Проверяем ещё и
+# comm, иначе «стоп» однажды пошлёт SIGINT чужому процессу.
+is_recorder() {
+    [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null \
+        && [ "$(cat "/proc/$1/comm" 2>/dev/null)" = wf-recorder ]
+}
+
+pid=""
+[ -f "$PIDF" ] && pid=$(cat "$PIDF" 2>/dev/null)
+
+if is_recorder "$pid"; then
+    # идёт запись — останавливаем
+    kill -INT "$pid" 2>/dev/null
+    for _ in 1 2 3 4 5 6 7 8; do
+        is_recorder "$pid" || break
+        sleep 0.5
+    done
+    # SIGINT не помог — SIGTERM, затем SIGKILL: файл может остаться
+    # недописанным, но процесс не должен пережить команду «стоп».
+    is_recorder "$pid" && kill -TERM "$pid" 2>/dev/null
+    sleep 1
+    is_recorder "$pid" && kill -KILL "$pid" 2>/dev/null
+    rm -f "$PIDF"
+    printf '0' > "$STATE"
+else
+    # не идёт — запускаем (старый PID-файл затираем: процесс мог упасть)
+    command -v wf-recorder >/dev/null 2>&1 || {
+        echo "driftshell-record: wf-recorder не установлен" >&2
+        printf '0' > "$STATE"; exit 1
+    }
+    [ -n "${WAYLAND_DISPLAY:-}" ] || {
+        echo "driftshell-record: нет WAYLAND_DISPLAY" >&2
+        printf '0' > "$STATE"; exit 1
+    }
+    rm -f "$PIDF"
+    out="$HOME/Videos/rec-$(date +%Y%m%d-%H%M%S).mp4"
+    # setsid без -f делает exec: $! — уже сам wf-recorder. С -f пришлось
+    # бы искать процесс через pgrep и можно было схватить чужую запись.
+    setsid wf-recorder -f "$out" >/dev/null 2>&1 &
+    pid=$!
+    sleep 1
+    if is_recorder "$pid"; then
+        printf '%s' "$pid" > "$PIDF"
+        printf '1' > "$STATE"
+    else
+        # не стартовал (нет выхода? нет прав на захват?) — честный 0
+        [ -n "$pid" ] && kill "$pid" 2>/dev/null
+        printf '0' > "$STATE"
+        exit 1
+    fi
+fi

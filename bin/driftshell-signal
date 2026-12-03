@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Сигнал шеллу Rocksy от driftwm: каждая строка — один тоггл.
+#   driftshell-signal launcher   — открыть/закрыть picker приложений
+#   driftshell-signal clipboard  — открыть/закрыть историю буфера
+#   driftshell-signal ai         — открыть/закрыть AI-панель
+#   driftshell-signal calendar   — открыть/закрыть календарь
+#   driftshell-signal settings   — открыть/закрыть настройки
+#   driftshell-signal emoji      — открыть/закрыть эмодзи-пикер
+#   driftshell-signal color      — открыть/закрыть пикер цвета
+#   driftshell-signal drawtoggle — включить/выключить режим рисования
+#   driftshell-signal drawerase  — ластик-тоггл (включает режим)
+#   driftshell-signal drawclear  — стереть холст
+#   driftshell-signal drawcolor  — следующий цвет пера
+#   driftshell-signal wallpaper  — следующая обоина
+#
+# Почему файлом, а не IPC: у quickshell 0.3 нет ни сокета, ни DBus-методов,
+# а QtQuick Shortcut работает только в фокусе (т.е. никогда для бара).
+# Поэтому driftwm-бинды пишут сюда, а шелл читает хвостом:
+#   tail -n +1 -F <файл>  ->  SplitParser  ->  сразу вызов по строке.
+# Append маленькой строкой атомарен, writer никогда не блокируется
+# (это обычный файл, а не fifo). Дубли подряд — это два тоггла (вернулись
+# обратно), так и задумано.
+
+set -uo pipefail
+
+DIR="$HOME/.cache/roksi"
+mkdir -p "$DIR"
+[ $# -ge 1 ] || { echo "usage: driftshell-signal <слово> (список — в шапке файла)" >&2; exit 1; }
+printf '%s %s\n' "$1" "$(date +%s%N)" >> "$DIR/signals.log"

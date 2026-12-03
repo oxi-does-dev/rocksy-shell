@@ -10,18 +10,34 @@
 - БД можно снести целиком: `rm ~/.local/share/roksi/clipboard/db`
   (вотчер создаст пустую).
 
-## Сигналы (driftwm → шелл)
+БД намеренно не бэкапится. Временные файлы `driftshell-clip` и скриншот
+`driftshell-pixel` живут в `$XDG_RUNTIME_DIR/roksi{,-pick}` с правами 0700,
+а не в общем `/tmp`; превью старше часа подчищаются сами.
+
+## Сигналы (композитор → шелл)
 Глобальные хоткеи живут в driftwm и дёргают шелл через файл
 `~/.cache/roksi/signals.log` (`driftshell-signal <слово>`), потому что
-QtQuick Shortcut работает только в фокусе. Панели:
-launcher, calendar, clipboard, emoji, settings, color, drawcolor,
-drawclear. Рисовалка — холдом Super+G / Super+Alt+G через driftshell-hold
-(evdev), очистка — Super+Shift+G.
+QtQuick Shortcut работает только в фокусе. Слова:
+`launcher`, `clipboard`, `ai`, `calendar`, `settings`, `emoji`, `color`,
+`dash`, `player`, `volume`, `wallpaper`, `lock`, `voice`,
+`drawtoggle`, `drawerase`, `drawclear`, `drawcolor`.
+
+Рисовалка — режим-тоггл (не удержание): `Super+G` включает/выключает,
+`Super+Alt+G` — ластик, `Super+Ctrl+G` — цвет, `Super+Shift+G` — стереть
+холст. Штрих, начатый на окне, едет вместе с окном; на пустом холсте —
+привязан к холсту. Демон `driftshell-hold` больше не нужен.
+
+## TTS
+`~/.config/roksi/tts.conf`:
+`TTS_ENGINE=silero|piper|espeak`, `TTS_VOICE=xenia|baya|...`. Читает
+`~/.local/bin/vox-say`; шелл вызывает его после ответа AI, если включено
+озвучивание. Захват микрофона — `vox-capture`.
 
 ## Перезапуск
 Только через `rocksy stop/reload/--force` — ручной `pkill` плодит
 сирот (subscribe+jq переезжают на init). Чистка сирот — `clean_orphans`
-в `bin/rocksy`, только когда шелл мёртв.
+в `bin/rocksy`, только когда шелл мёртв. `rocksy` убивает только процесс
+своего конфига (`-p .../roksi/shell.qml`), чужие quickshell не трогает.
 
 ## Монитор: выключение и возврат
 При выключении питания монитора (не DPMS, а реальный hotplug) driftwm убивает
@@ -33,7 +49,7 @@ screen, а upstream Quickshell закрывает `PanelWindow` навсегда
 `WlrLayershell` запоминает, что панель была видима, и пересоздаёт её, когда
 появляется реальный выход (`screenAdded`/`screenRemoved`). Панели, скрытые
 пользователем, не трогаются. Правка в
-`src/wayland/wlr_layershell/{surface.cpp,wlr_layershell.cpp,wlr_layershell.hpp}`;
+`src/wayland/wlr_layershell/{surface.cpp,surface.hpp,wlr_layershell.cpp,wlr_layershell.hpp}`;
 резервная копия диффа — `~/.config/roksi/quickshell-rocksy-local.patch`.
 После пересборки Quickshell: `rocksy reload`; при hotplug в
 `~/.cache/roksi/shell.log` должны быть строки
@@ -41,3 +57,5 @@ screen, а upstream Quickshell закрывает `PanelWindow` навсегда
 
 ## Настройки
 `~/.config/roksi/settings.conf` (KEY=0/1), панель — `rocksy settings`.
+Гамма монитора: `roksi-gamma --set 25` (100 = без изменений), значение
+хранится в `~/.cache/roksi/gamma`; шелл поднимает демон при первом изменении.

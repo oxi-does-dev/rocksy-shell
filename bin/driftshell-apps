@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Приложения для лаунчера Rocksy.
+#
+# Формат: одна строка на приложение, поля через TAB:
+#   A<имя<TAB>путь_к_иконке<TAB>команда
+# Таб выбран потому, что в именах и командах бывают пробелы. Табов в .desktop не бывает.
+#
+# Быстро: ОДИН gawk на все .desktop сразу (а не форк на файл) + только
+# builtin-проверки [ -f ] для иконок. Замер: ~0.15с на ~170 приложений.
+
+set -uo pipefail
+
+resolve_icon() {
+    local icon="$1" d s p
+    [ -n "$icon" ] || return 0
+    case "$icon" in
+        /*) [ -f "$icon" ] && { printf '%s' "$icon"; return 0; } ;;
+    esac
+    for d in /usr/share/icons/hicolor /usr/share/icons/Adwaita \
+             "$HOME/.local/share/icons" "$HOME/.icons"; do
+        [ -d "$d" ] || continue
+        # PNG по возрастанию адекватности для 24px (потом SVG-вектор),
+        # большие размеры в конце (zed живёт вообще только в 512x512)
+        for s in 48x48 32x32 64x64 24x24 22x22 16x16 128x128 256x256 512x512; do
+            p="$d/$s/apps/$icon.png"
+            [ -f "$p" ] && { printf '%s' "$p"; return 0; }
+        done
+        p="$d/scalable/apps/$icon.svg"
+        [ -f "$p" ] && { printf '%s' "$p"; return 0; }
+    done
+    return 0
+}
+
+{
+gawk -F= '
+FNR == 1 { hidden=0; name=""; exec=""; icon=""; got_n=0; got_e=0; got_i=0 }
+/^NoDisplay=(true|TRUE)$/ { hidden=1 }
+/^OnlyShowIn=.*KDE;/ { hidden=1 }
+/^Name[^=]*=/ && !got_n { name=substr($0, index($0, "=")+1); got_n=1 }
+/^Exec=/ && !got_e { exec=substr($0, index($0, "=")+1); got_e=1 }
+/^Icon=/ && !got_i { icon=substr($0, index($0, "=")+1); got_i=1 }
+ENDFILE {
+    if (!hidden && name != "" && exec != "") {
+        gsub(/%[fFuUdDnNickvm]/, " ", exec);
+        gsub(/[ \t]+/, " ", exec);
+        gsub(/^ | $/, "", exec);
+        printf "%s\t%s\t%s\n", name, icon, exec;
+    }
+}' /usr/share/applications/*.desktop "$HOME"/.local/share/applications/*.desktop 2>/dev/null \
+| while IFS=$'\t' read -r name icon exec; do
+    [ -n "$name" ] && [ -n "$exec" ] || continue
+    printf 'A\t%s\t%s\t%s\n' "$name" "$(resolve_icon "$icon")" "$exec"
+done
+} | sort -f -u

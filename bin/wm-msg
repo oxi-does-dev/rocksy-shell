@@ -1,0 +1,46 @@
+#!/bin/sh
+# wm-msg — отправить команду запущенному композитору.
+#
+# По умолчанию helpers Rocksy говорили только с driftwm. Теперь есть oxide:
+# если в XDG_RUNTIME_DIR лежит сокет oxide-<display>.sock, команда уходит в
+# oxide, иначе — в driftwm. Так одни и те же скрипты работают в обеих
+# сессиях без переключателей в конфиге.
+#
+# Переопределить бинарь oxide: OXIDE_BIN=/path/to/oxide wm-msg state
+
+set -u
+
+oxide_bin=${OXIDE_BIN:-}
+if [ -z "$oxide_bin" ]; then
+	if [ -x "$HOME/Projex/oxide/build/oxide" ]; then
+		oxide_bin="$HOME/Projex/oxide/build/oxide"
+	elif command -v oxide >/dev/null 2>&1; then
+		oxide_bin=$(command -v oxide)
+	fi
+fi
+
+sock=
+if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+	# Есть WAYLAND_DISPLAY: говорим с oxide только если это его сессия,
+	# иначе — с driftwm. Так команда не улетит в чужой запущенный oxide.
+	if [ -S "$XDG_RUNTIME_DIR/oxide-$WAYLAND_DISPLAY.sock" ]; then
+		sock="$XDG_RUNTIME_DIR/oxide-$WAYLAND_DISPLAY.sock"
+	fi
+elif [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+	# Без WAYLAND_DISPLAY (например, из systemd-юнита) берём самый свежий
+	# сокет oxide: сессия обычно одна.
+	for s in "$XDG_RUNTIME_DIR"/oxide-*.sock; do
+		[ -S "$s" ] || continue
+		if [ -z "$sock" ] || [ "$s" -nt "$sock" ]; then
+			sock="$s"
+		fi
+	done
+fi
+
+if [ -n "$sock" ] && [ -n "$oxide_bin" ]; then
+	display=${sock##*/oxide-}
+	display=${display%.sock}
+	exec env WAYLAND_DISPLAY="$display" "$oxide_bin" msg "$@"
+fi
+
+exec driftwm msg "$@"

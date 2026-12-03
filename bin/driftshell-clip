@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# driftshell-clip — мост между cliphist и панелью буфера Rocksy.
+# БД персистентная: ~/.local/share/roksi/clipboard/db (НЕ кеш — переживает
+# перезагрузки и чистки ~/.cache). Пишет туда вотчер driftshell-clipd.
+#
+#   list          — строки "id<TAB>preview", превью уже в одну строку
+#                   (cliphist сам сплющивает многострочники)
+#   copy <id>     — вернуть запись в буфер (тип определяется по содержимому)
+#   show <id>     — декодировать картинку в приватный runtime-каталог и
+#                   напечатать путь (для превью)
+
+set -uo pipefail
+umask 077
+
+DB="$HOME/.local/share/roksi/clipboard/db"
+# Буфер может содержать пароли и личные фото: временные файлы — только в
+# каталоге 0700 внутри XDG_RUNTIME_DIR, не в общем /tmp.
+RT="${XDG_RUNTIME_DIR:-/tmp}/roksi"
+tmpdir_init() {
+    mkdir -p "$RT" && chmod 700 "$RT"
+}
+
+case "${1:-}" in
+    list)
+        cliphist -db-path "$DB" list 2>/dev/null || true
+        ;;
+    copy)
+        [ $# -ge 2 ] || exit 1
+        tmpdir_init || exit 1
+        tmp=$(mktemp "$RT/clip.XXXXXX") || exit 1
+        cliphist -db-path "$DB" decode "$2" > "$tmp" 2>/dev/null || { rm -f "$tmp"; exit 1; }
+        mime=$(file -b --mime-type "$tmp")
+        case "$mime" in
+            text/*) wl-copy < "$tmp" ;;
+            *)      wl-copy -t "$mime" < "$tmp" ;;
+        esac
+        rc=$?
+        rm -f "$tmp"
+        exit $rc
+        ;;
+    thumbs)
+        # Мини-превью картинок для списка: "id<TAB>/path/thumb.png" на строку.
+        # Декодируем только image-записи и только верх списка (окно ~60):
+        # полноразмерный decode каждой записи на каждое открытие панели — это
+        # то, из-за чего панель тормозила. Кеш в ~/.cache/roksi/clipthumbs
+        # инвалидируется по id (cliphist id монотонны), так что второй раз —
+        # мгновенно.
+        THUMBS="$HOME/.cache/roksi/clipthumbs"
+        mkdir -p "$THUMBS"
+        n=0
+        while IFS=$'\t' read -r id prev; do
+            [ -n "${id:-}" ] || continue
+            n=$((n + 1)); [ "$n" -gt 60 ] && break
+            case "$prev" in
+                "[[ binary data"*) ;;
+                *) continue ;;
+            esac
+            case "$id" in *[!0-9]*) continue;; esac
+            out="$THUMBS/$id.png"
+            if [ ! -s "$out" ]; then
+                timeout 4 bash -c 'cliphist -db-path "$1" decode "$2" 2>/dev/null | convert - -thumbnail 96x96 png:"$3" 2>/dev/null' _ "$DB" "$id" "$out" || true
+            fi
+            [ -s "$out" ] && printf '%s\t%s\n' "$id" "$out"
+        done < <(cliphist -db-path "$DB" list 2>/dev/null)
+        ;;
+    show)
+        [ $# -ge 2 ] || exit 1
+        tmpdir_init || exit 1
+        # Панель, закрытая без выбора, не удаляет превью — подчищаем старые
+        # сами, иначе файлы копятся до конца сессии.
+        find "$RT" -maxdepth 1 -type f -name 'clip-prev.*' -mmin +60 \
+            -delete 2>/dev/null || true
+        tmp=$(mktemp "$RT/clip-prev.XXXXXX.png") || exit 1
+        cliphist -db-path "$DB" decode "$2" > "$tmp" 2>/dev/null || { rm -f "$tmp"; exit 1; }
+        case "$(file -b --mime-type "$tmp")" in
+            image/*) printf '%s\n' "$tmp" ;;
+            *) rm -f "$tmp"; exit 1 ;;
+        esac
+        ;;
+    *)
+        echo "usage: driftshell-clip list|thumbs|copy <id>|show <id>" >&2
+        exit 1
+        ;;
+esac

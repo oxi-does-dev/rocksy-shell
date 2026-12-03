@@ -1,30 +1,26 @@
 // ─────────────────────────────────────────────────────────────────────────
-//  Rocksy Shell — конфиг quickshell для driftwm
+//  Rocksy Shell — конфиг Quickshell для driftwm / oxide
 //
-//  Состав: обои (слой Background), верхний бар, док окон, лаунчер с
-//  поиском, OSD громкости.
+//  Состав: обои (слой Background), верхний бар с треем, док окон,
+//  лаунчер с поиском, календарь, буфер обмена, эмодзи, настройки,
+//  AI-панель, рисовалка и OSD громкости.
 //  Палитра — Nord: Polar Night 2E3440/3B4252/434C5E/4C566A,
 //  Snow Storm D8DEE9/ECEFF4, Frost 88C0D0.
 //
-//  Что проверено перед написанием (обходом типов, не по памяти):
-//    есть      PanelWindow, Rectangle, Text, Row/Column, RowLayout,
-//              GridLayout, Timer, MouseArea, Repeater, Loader, Flow,
-//              Process, StdioCollector, DataStreamParser, TextInput,
-//              ScrollView, LinearGradient, Rotation, PopupWindow
-//    НЕТ       IconImage  — иконки freedesktop из QML не подтянуть,
-//                         поэтому док рисует глифы по app_id
-//              SystemTray — трея нет; если он нужен, оставляем waybar
+//  Проверено на Quickshell 0.3.2 / Qt 6.12: PanelWindow, IconImage,
+//  SystemTray, SplitParser, Process, PopupWindow, слои wlr-layer-shell.
 //
 //  ВАЖНО про проверку: quickshell можно проверить офлайн командой
 //    QT_QPA_PLATFORM=offscreen XDG_RUNTIME_DIR=/tmp/qr quickshell -p <config>
 //  Она ловит ошибки типов и синтаксиса, но НЕ проверяет данные в
 //  рантайме: PanelWindow на offscreen падает раньше, чем оживает QML.
-//  Данные проверялись отдельно, запуском скриптов.
+//  Штатная проверка — `rocksy check` (сам подставляет бинарь и время).
 //
-//  Данные приходят тремя потоками из ~/.local/bin:
-//    driftshell-line  — "cpu mem net заголово��" раз в секунду
-//    driftshell-state — JSON окон driftwm раз в 2 секунды
-//    driftshell-apps  — список .desktop для лаунчера (запуск по SUPER+D)
+//  Потоки данных из ~/.local/bin (все — построчно через SplitParser):
+//    driftshell-line  — "cpu mem net vol mute rec ..." раз в секунду
+//    driftshell-state — JSON окон/камеры/раскладки (wm-msg subscribe)
+//    driftshell-apps  — список .desktop для лаунчера (SUPER+D)
+//    tail signals.log — команды от биндов композитора (driftshell-signal)
 // ─────────────────────────────────────────────────────────────────────────
 
 import QtQuick
@@ -33,6 +29,7 @@ import QtQuick.Controls
 import Quickshell
 import Quickshell.Io
 import Quickshell.Services.Mpris
+import Quickshell.Services.Pipewire
 import Quickshell.Services.SystemTray
 import Quickshell.Services.Notifications
 import Quickshell.Services.Pam
@@ -70,7 +67,13 @@ ShellRoot {
     property string cpuName: "—"
     property string title: ""
     property string layout: ""
-    property var windows: []          // [{id, app, title, focused, frame, fsize}]
+    property var windows: []          // [{id, app, title, focused, frame, fsize, x, y, w, h}]
+    // Камера/зум активного выхода — для рисовалки: штрихи живут в
+    // координатах холста и окон, а не экрана.
+    property real camX: 0
+    property real camY: 0
+    property real zoom: 1
+    property string winSig: ""        // подпись windows, чтобы не репейнтить зря
     // Кадры кассеты: [{n, count, focused, id, apps, titles}] — бар и дашборд
     property var frames: []
     // Обои: список ~/Pictures/wallpapers/*.png и сохранённый выбор
@@ -100,6 +103,17 @@ ShellRoot {
     property int pickZoomIdx: 0
     property real drawX: -100
     property real drawY: -100
+    // Трансформация, замороженная на время штриха: обновления камеры и окон
+    // посреди движения не должны давать вертикальные «отстрелы».
+    property real strokeCamX: 0
+    property real strokeCamY: 0
+    property real strokeZoom: 1
+    property real strokeWinX: 0
+    property real strokeWinY: 0
+    // Диагностика рисовалки: пишем в shell.log только события вокруг штриха.
+    property bool drawMismatch: false
+    property string drawDbgLast: ""
+    property double drawDbgLastT: 0
     property real pickX: 0
     property real pickY: 0
     property string pickHex: ""
@@ -107,16 +121,16 @@ ShellRoot {
     property string pickHsv: ""
     property int pickLastRead: 0
     property int pickCapSeen: 0     // длина pickCapOut.text на момент открытия (см. тик)
-    // Рисовалка
+    // Рисовалка: режим-тоггл (Super+G), штрихи привязаны к окнам.
     property bool drawing: false
     property bool erasing: false
+    property bool strokeActive: false
+    property int curWin: -1          // id окна текущего штриха (-1 — пустой холст)
     property int penColor: 0
     property var penColors: ["#5E81AC", "#88C0D0", "#81A1C1", "#EBCB8B", "#A3BE8C", "#BF616A", "#ECEFF4"]
-    property var strokes: []
+    property var strokes: []         // [{color, w, win, pts}] — pts в координатах окна/холста
     property var curPts: []
     function penHex() { return penColors[penColor % penColors.length]; }
-    property int sigSeen: 0
-    property bool sigInit: false
     property bool clipboardOpen: false
     property bool emojiOpen: false
     property string emojiFilter: ""
@@ -251,8 +265,10 @@ ShellRoot {
         else if (action === "off")
             powerProc.command = ["bash", "-lc", "systemctl poweroff"];
         else if (action === "exit")
+            // wm-msg сам выбирает oxide или driftwm по сокету сессии —
+            // не привязываемся к одному бинарю и одному пользователю.
             powerProc.command = ["bash", "-lc",
-                "/home/alt/Projex/oxide/build/oxide msg action quit"];
+                "\"$HOME/.local/bin/wm-msg\" action quit"];
         powerProc.running = true;
     }
     Timer {
@@ -382,68 +398,230 @@ ShellRoot {
     }
 
     // ── потоки данных ─────────────────────────────────────────────────────
-    // Разбор идёт опросом свойства .text по таймеру. DataStreamParser в этой
-    // сборке не подключается как stream: (проверено тремя репродукциями —
-    // "base class"), а .text у StdioCollector работает. Поэтому берём
-    // последнюю строку буфера, а непрерывный поток разбираем целиком.
+    // Непрерывные построчные потоки (состояние driftwm, сигналы) идут через
+    // SplitParser: он отдаёт только целые строки. StdioCollector остался
+    // для коротких/редких команд (метрики, буфер обмена), где нужен весь
+    // накопленный вывод.
 
     Process {
         id: metrics
         command: ["bash", "-lc", "$HOME/.local/bin/driftshell-line"]
         running: true
-        stdout: StdioCollector { id: metricsOut; waitForEnd: false }
+        // SplitParser: driftshell-line печатает ровно одну строку в секунду,
+        // поэтому разбираем её сразу по приходу. StdioCollector копил весь
+        // вывод, а таймер раз в секунду заново брал последнюю строку — на
+        // старте мог поймать недописанную.
+        stdout: SplitParser {
+            onRead: function(line) { root.applyMetricsLine(line); }
+        }
     }
 
+    property double metricsLastAt: 0
+    // Сторож: если поток замолчал (процесс умер или завис), перезапускаем
+    // его. Раньше процесс дёргали каждые 30 секунд без причины.
     Timer {
         interval: 30000
         running: true
         repeat: true
-        onTriggered: { metrics.running = false; metrics.running = true; }
-    }
-
-    // subscribe шпарит ~7 снапшотов/с в StdioCollector без обрезки —
-    // перезапуск раз в минуту чистит буфер (тик берёт последний).
-    Timer {
-        interval: 60000
-        running: true
-        repeat: true
-        onTriggered: { stateProc.running = false; stateProc.running = true; }
-    }
-
-    Timer {
-        interval: 1000
-        running: true
-        repeat: true
-        triggeredOnStart: true
         onTriggered: {
-            var t = (metricsOut.text || "").trim();
-            if (t.length === 0) return;
-            var line = t.split("\n").pop().trim();
-            var d = line.split(" ");
-            if (d.length < 3) return;
-            root.cpu  = d[0];
-            root.mem  = d[1];
-            root.net  = d[2];
-            if (d.length >= 4) root.vol = d[3];
-            if (d.length >= 5) root.isMuted = (d[4] === "1") ? 1 : 0;
-            if (d.length >= 6) root.recording = (d[5] === "1") ? 1 : 0;
-            if (d.length >= 7) root.cpuTemp = d[6];
-            if (d.length >= 8) root.gpuTemp = d[7];
-            if (d.length >= 9) root.gpuUtil = d[8];
-            if (d.length >= 10) root.ramUsed = d[9];
-            if (d.length >= 11) root.ramTotal = d[10];
-            if (d.length >= 12) root.wm = d[11];
-            if (d.length > 12) root.cpuName = d.slice(12).join(" ");
-            // Заголовок сюда больше не входит: он прилетает мгновенно
-            // через driftshell-state (T-строки), а не раз в секунду.
+            if (root.metricsLastAt > 0 && Date.now() - root.metricsLastAt < 5000) return;
+            metrics.running = false;
+            metrics.running = true;
         }
+    }
+
+    function applyMetricsLine(line) {
+        var t = (line || "").trim();
+        if (t.length === 0) return;
+        var d = t.split(" ");
+        if (d.length < 3) return;
+        root.cpu  = d[0];
+        root.mem  = d[1];
+        root.net  = d[2];
+        if (d.length >= 4 && !root.pwSinkAudio) root.vol = d[3];
+        if (d.length >= 5 && !root.pwSinkAudio) root.isMuted = (d[4] === "1") ? 1 : 0;
+        if (d.length >= 6) root.recording = (d[5] === "1") ? 1 : 0;
+        if (d.length >= 7) root.cpuTemp = d[6];
+        if (d.length >= 8) root.gpuTemp = d[7];
+        if (d.length >= 9) root.gpuUtil = d[8];
+        if (d.length >= 10) root.ramUsed = d[9];
+        if (d.length >= 11) root.ramTotal = d[10];
+        if (d.length >= 12) root.wm = d[11];
+        if (d.length > 12) root.cpuName = d.slice(12).join(" ");
+        root.metricsLastAt = Date.now();
+        // Заголовок сюда больше не входит: он прилетает мгновенно
+        // через driftshell-state (T-строки), а не раз в секунду.
     }
 
     Process {
         id: stateProc
         command: ["bash", "-lc", "$HOME/.local/bin/driftshell-state"]
         running: true
-        stdout: StdioCollector { id: stateOut; waitForEnd: false }
+        stdout: SplitParser {
+            // Один снапшот — одна строка. StdioCollector отдавал весь
+            // накопленный буфер, и onDataChanged мог разобрать последнюю
+            // строку недописанной: окна и камера дёргались.
+            onRead: function(line) { root.handleStateLine(line); }
+        }
+    }
+
+    function drawDbg(msg) {
+        var now = Date.now();
+        if (msg === root.drawDbgLast && now - root.drawDbgLastT < 1000) return;
+        root.drawDbgLast = msg;
+        root.drawDbgLastT = now;
+        console.log("DRAWDBG " + now + " " + msg);
+    }
+
+    // Сигналы от driftwm (Super-тап и др.) разбираем сразу, как только
+    // tail выдал строку. Раньше это делал таймер 250 мс — Super открывал
+    // launcher с задержкой до четверти секунды. Файл сигналов чистится
+    // при старте, поэтому каждая прочитанная строка — новая.
+    function handleSignalLine(line) {
+        if (!line) return;
+        var sp = line.indexOf(" ");
+        var word = sp > 0 ? line.slice(0, sp) : line;
+        if (word === "launcher") root.toggleLauncher();
+        else if (word === "voice") root.aiVoicePrompt(sp > 0 ? line.slice(sp + 1) : "");
+        else if (word === "assign") root.assignOpen = true;
+        else if (word === "assigned" || word === "assign-off") root.assignOpen = false;
+        else if (word === "calendar") root.toggleCalendar();
+        else if (word === "clipboard") root.clipboardOpen = !root.clipboardOpen;
+        else if (word === "emoji") root.emojiOpen = !root.emojiOpen;
+        else if (word === "settings") root.settingsOpen = !root.settingsOpen;
+        else if (word === "ai") root.aiOpen = !root.aiOpen;
+        else if (word === "dash") root.toggleDash();
+        else if (word === "player") root.playerOpen = !root.playerOpen;
+        else if (word === "volume") root.toggleVolume();
+        else if (word === "wallpaper") root.nextWallpaper();
+        else if (word === "lock") root.lockOpen = true;
+        else if (word === "color") root.openColorPick();
+        else if (word === "drawclear") {
+            root.strokes = [];
+            root.curPts = [];
+            root.curWin = -1;
+            root.strokeActive = false;
+            drawCanvas.requestPaint();
+        }
+        else if (word === "drawtoggle") {
+            // Super+G: включить/выключить режим рисования.
+            root.drawing = !root.drawing;
+            root.erasing = false;
+            root.curPts = [];
+            root.curWin = -1;
+            root.strokeActive = false;
+            drawCanvas.requestPaint();
+        }
+        else if (word === "drawerase") {
+            // Super+Alt+G: ластик-тоггл (включает режим, если был выкл).
+            root.drawing = true;
+            root.erasing = !root.erasing;
+            root.curPts = [];
+            root.curWin = -1;
+            root.strokeActive = false;
+            drawCanvas.requestPaint();
+        }
+        else if (word === "drawcolor") {
+            root.penColor = (root.penColor + 1) % root.penColors.length;
+            drawCanvas.requestPaint();
+        }
+    }
+
+    // Состояние окон и камеры — тоже по событию: driftshell-state печатает
+    // только изменившиеся снапшоты. Тик 250 мс задерживал заголовки в баре
+    // и заставлял слой рисования отставать от камеры и окон.
+    function handleStateLine(line) {
+        if (!line) return;
+        var parts = line.split("\u001f");  // \x1f unit separator, см. driftshell-state
+        if (parts.length < 3) return;
+        root.layout = (parts[0] !== "-") ? parts[0] : "";
+        root.title = parts[2];
+        // Камера активного выхода: без неё штрихи не привязать к окнам.
+        if (parts.length >= 4) {
+            var cam = parts[3].split(" ");
+            if (cam.length >= 3) {
+                var nx = parseFloat(cam[0]), ny = parseFloat(cam[1]);
+                var nz = parseFloat(cam[2]);
+                if (isFinite(nx) && isFinite(ny) && isFinite(nz)) {
+                    if (nx !== root.camX || ny !== root.camY || nz !== root.zoom) {
+                        if (root.strokeActive)
+                            root.drawDbg("state cam " + root.camX + "," + root.camY
+                                         + "@" + root.zoom + " -> " + nx + "," + ny
+                                         + "@" + nz);
+                        root.camX = nx; root.camY = ny; root.zoom = nz || 1;
+                        drawCanvas.requestPaint();
+                    }
+                }
+            }
+        }
+        var list = [];
+        if (parts[1].length > 0) {
+            var ws = parts[1].split("\u001e");  // \x1e record separator
+            for (var j = 0; j < ws.length; j++) {
+                var f = ws[j].split(" ");
+                if (f.length >= 3)
+                    list.push({
+                        id: parseInt(f[0]), app: f[1], focused: f[2] === "1",
+                        frame: (f.length >= 4) ? parseInt(f[3]) : 0,
+                        fsize: (f.length >= 5) ? parseInt(f[4]) : 0,
+                        x: (f.length >= 6) ? parseFloat(f[5]) : 0,
+                        y: (f.length >= 7) ? parseFloat(f[6]) : 0,
+                        w: (f.length >= 8) ? parseFloat(f[7]) : 0,
+                        h: (f.length >= 9) ? parseFloat(f[8]) : 0,
+                        title: (f.length >= 10) ? f.slice(9).join(" ") : ""
+                    });
+            }
+        }
+        if (list.length > 0) {
+            // Окна перетаскивают — штрихи должны ехать следом. Репейнт
+            // только когда геометрия/фокус реально изменились. Пустой
+            // список не применяем: переходный снапшот без модели окон
+            // иначе сбросил бы привязку штрихов посреди линии.
+            var wsig = JSON.stringify(list);
+            if (wsig !== root.winSig) {
+                if (root.strokeActive && root.curWin >= 0) {
+                    var ow = root.winById(root.curWin), nw = null;
+                    for (var q = 0; q < list.length; q++)
+                        if (list[q].id === root.curWin) { nw = list[q]; break; }
+                    if (ow && nw)
+                        root.drawDbg("state win " + root.curWin + " " + ow.x + "," + ow.y
+                                     + " -> " + nw.x + "," + nw.y);
+                    else if (ow && !nw)
+                        root.drawDbg("state win " + root.curWin + " gone");
+                    else if (!ow && nw)
+                        root.drawDbg("state win " + root.curWin + " appeared "
+                                     + nw.x + "," + nw.y);
+                }
+                root.winSig = wsig;
+                root.windows = list;
+                drawCanvas.requestPaint();
+            }
+        }
+        // Кадры для индикатора: окна приходят в порядке фокуса, поэтому
+        // собираем их по номеру кадра и сортируем — тики идут по ленте.
+        // Кадр 0 (driftwm без модели кадров) просто не попадает сюда.
+        var fmap = ({});
+        for (var wi = 0; wi < list.length; wi++) {
+            var wv = list[wi];
+            if (!wv.frame) continue;
+            var fe = fmap[wv.frame];
+            if (!fe) {
+                fmap[wv.frame] = { n: wv.frame, count: wv.fsize || 1,
+                                   focused: wv.focused, id: wv.id,
+                                   apps: [wv.app], titles: [wv.title] };
+            } else {
+                fe.apps.push(wv.app);
+                fe.titles.push(wv.title);
+                if (wv.focused) {
+                    fe.focused = true;
+                    fe.id = wv.id;
+                }
+            }
+        }
+        var fl = [];
+        for (var fk in fmap) fl.push(fmap[fk]);
+        fl.sort(function(a, b) { return a.n - b.n; });
+        root.frames = fl;
     }
 
     // Хвост файла сигналов от driftwm (Super-тап и др.): каждая строка —
@@ -452,7 +630,9 @@ ShellRoot {
         id: sigTail
         command: ["bash", "-lc", "mkdir -p \"$HOME/.cache/roksi\" && : > \"$HOME/.cache/roksi/signals.log\" && exec tail -n +1 -F \"$HOME/.cache/roksi/signals.log\" 2>/dev/null"]
         running: true
-        stdout: StdioCollector { id: sigOut; waitForEnd: false }
+        stdout: SplitParser {
+            onRead: function(line) { root.handleSignalLine(line); }
+        }
     }
 
     Process {
@@ -467,45 +647,6 @@ ShellRoot {
         repeat: true
         triggeredOnStart: true
         onTriggered: {
-            // Сигналы: считаем строки, новые — выполняем. Первая итерация
-            // только запоминает baseline, иначе старые строки при рестарте
-            // шелла дёрнули бы панели. Файл чистили — перебазируемся молча.
-            var sgt = sigOut.text || "";
-            var sgl = sgt.length > 0 ? sgt.split("\n") : [];
-            var sign = (sgl.length > 0 && sgl[sgl.length - 1].length === 0) ? sgl.length - 1 : sgl.length;
-            if (!root.sigInit) { root.sigSeen = sign; root.sigInit = true; }
-            else if (sign < root.sigSeen) { root.sigSeen = sign; }
-            else {
-                for (var si = root.sigSeen; si < sign; si++) {
-                    var sln = sgl[si];
-                    var sp = sln.indexOf(" ");
-                    var word = sp > 0 ? sln.slice(0, sp) : sln;
-                    if (word === "launcher") root.toggleLauncher();
-                    else if (word === "voice") root.aiVoicePrompt(sp > 0 ? sln.slice(sp + 1) : "");
-                    else if (word === "assign") root.assignOpen = true;
-                    else if (word === "assigned" || word === "assign-off") root.assignOpen = false;
-                    else if (word === "calendar") root.toggleCalendar();
-                    else if (word === "clipboard") root.clipboardOpen = !root.clipboardOpen;
-                    else if (word === "emoji") root.emojiOpen = !root.emojiOpen;
-                    else if (word === "settings") root.settingsOpen = !root.settingsOpen;
-                    else if (word === "ai") root.aiOpen = !root.aiOpen;
-                    else if (word === "dash") root.toggleDash();
-                    else if (word === "player") root.playerOpen = !root.playerOpen;
-                    else if (word === "wallpaper") root.nextWallpaper();
-                    else if (word === "lock") root.lockOpen = true;
-                    else if (word === "color") root.openColorPick();
-                    else if (word === "drawclear") {
-                        root.strokes = [];
-                        root.curPts = [];
-                        drawCanvas.requestPaint();
-                    }
-                    else if (word === "drawcolor") {
-                        root.drawing = true; root.erasing = false;
-                        root.penColor = (root.penColor + 1) % root.penColors.length;
-                    }
-                }
-                root.sigSeen = sign;
-            }
             // буфер обмена: список перечитываем, только пока панель открыта
             if (root.clipboardOpen) {
                 var ct = clipOut.text || "";
@@ -569,67 +710,9 @@ ShellRoot {
             // (по событию, без ожидания тика). Здесь только сторож сэмплера.
             // сэмплер умер (а панель открыта) — поднять заново
             if (root.colorOpen && root.pickW > 0 && !pixServe.running) {
-                pixServe.command = ["bash", "-lc", "/home/alt/.local/bin/driftshell-pixel serve"];
+                pixServe.command = ["bash", "-lc", "$HOME/.local/bin/driftshell-pixel serve"];
                 pixServe.running = true;
             }
-            var t = stateOut.text || "";
-            if (t.length === 0) return;
-            // .text — это ВЕСЬ накопленный буфер, а не дельта. Протокол
-            // driftshell-state: один снапшот — одна строка, поля через
-            // \u001f, W-записи через \u001e. Берём ПОСЛЕДНЮЮ непустую
-            // строку — это самое свежее состояние.
-            // Опрос 250мс: сами данные прилетают по событиям (subscribe),
-            // задержка — только этот тик.
-            var lines = t.split("\n");
-            var line = "";
-            for (var k = lines.length - 1; k >= 0; k--) {
-                if (lines[k].length > 0) { line = lines[k]; break; }
-            }
-            if (line.length === 0) return;
-            var parts = line.split("\u001f");  // \x1f unit separator, см. driftshell-state
-            if (parts.length < 3) return;
-            root.layout = (parts[0] !== "-") ? parts[0] : "";
-            root.title = parts[2];
-            var list = [];
-            if (parts[1].length > 0) {
-                var ws = parts[1].split("\u001e");  // \x1e record separator
-                for (var j = 0; j < ws.length; j++) {
-                    var f = ws[j].split(" ");
-                    if (f.length >= 3)
-                        list.push({
-                            id: parseInt(f[0]), app: f[1], focused: f[2] === "1",
-                            frame: (f.length >= 4) ? parseInt(f[3]) : 0,
-                            fsize: (f.length >= 5) ? parseInt(f[4]) : 0,
-                            title: (f.length >= 6) ? f.slice(5).join(" ") : ""
-                        });
-                }
-            }
-            if (list.length > 0) root.windows = list;
-            // Кадры для индикатора: окна приходят в порядке фокуса, поэтому
-            // собираем их по номеру кадра и сортируем — тики идут по ленте.
-            // Кадр 0 (driftwm без модели кадров) просто не попадает сюда.
-            var fmap = ({});
-            for (var wi = 0; wi < list.length; wi++) {
-                var wv = list[wi];
-                if (!wv.frame) continue;
-                var fe = fmap[wv.frame];
-                if (!fe) {
-                    fmap[wv.frame] = { n: wv.frame, count: wv.fsize || 1,
-                                       focused: wv.focused, id: wv.id,
-                                       apps: [wv.app], titles: [wv.title] };
-                } else {
-                    fe.apps.push(wv.app);
-                    fe.titles.push(wv.title);
-                    if (wv.focused) {
-                        fe.focused = true;
-                        fe.id = wv.id;
-                    }
-                }
-            }
-            var fl = [];
-            for (var fk in fmap) fl.push(fmap[fk]);
-            fl.sort(function(a, b) { return a.n - b.n; });
-            root.frames = fl;
         }
     }
 
@@ -713,7 +796,7 @@ ShellRoot {
             .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
             .replace(/\s+/g, " ").trim();
         if (clean.length === 0) return;
-        ttsProc.command = ["/home/alt/.local/bin/vox-say", clean.slice(0, 600)];
+        ttsProc.command = [(Quickshell.env("HOME") || "$HOME") + "/.local/bin/vox-say", clean.slice(0, 600)];
         ttsProc.running = true;
     }
     Process { id: ttsProc; command: []; running: false }
@@ -728,7 +811,7 @@ ShellRoot {
         if (root.dictOn) { dictProc.running = false; return; }
         root.dictTarget = target;
         root.dictOn = true;
-        var cmd = ["/home/alt/.local/bin/vox-capture"];
+        var cmd = [(Quickshell.env("HOME") || "$HOME") + "/.local/bin/vox-capture"];
         if (target === "wtype") cmd.push("--wtype");
         dictProc.command = cmd;
         dictProc.running = true;
@@ -750,7 +833,7 @@ ShellRoot {
     }
     Connections {
         target: root
-        onAiBusyChanged: {
+        function onAiBusyChanged() {
             if (root.aiBusy || !root.aiSpeakAfter) return;
             root.aiSpeakAfter = false;
             var ans = root.aiFinalAnswer();
@@ -1384,7 +1467,14 @@ ShellRoot {
                             anchors.bottomMargin: -14
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: root.drawing = false
+                            onClicked: {
+                                root.drawing = false;
+                                root.erasing = false;
+                                root.curPts = [];
+                                root.strokeActive = false;
+                                root.curWin = -1;
+                                drawCanvas.requestPaint();
+                            }
                         }
                     }
                     Text {
@@ -1441,7 +1531,13 @@ ShellRoot {
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
                             anchors.rightMargin: -100
-                            onClicked: root.volumeMute()
+                            acceptedButtons: Qt.LeftButton | Qt.RightButton
+                            // ЛКМ — GUI громкости, ПКМ — быстрый мьют,
+                            // колесо — шаг 2% без открытия панели.
+                            onClicked: function(mouse) {
+                                if (mouse.button === Qt.RightButton) root.volumeMute();
+                                else root.toggleVolume();
+                            }
                             onWheel: function(wheel) {
                                 if (wheel.angleDelta.y > 0) root.volumeUp();
                                 else root.volumeDown();
@@ -1467,38 +1563,31 @@ ShellRoot {
                                     anchors.fill: parent
                                     source: modelData.icon
                                 }
-                                // Платформенное меню привязано к самой
-                                // иконке: открывается под ней, не уезжает
-                                // при изменении ширины бара.
-                                QsMenuAnchor {
-                                    id: trayMenu
-                                    anchor.item: trayIcon
-                                }
+                                // Меню трея рисует сам шелл (см. TRAY MENU
+                                // ниже), поэтому тут только иконка и клики.
                                 MouseArea {
                                     anchors.fill: parent
                                     anchors.topMargin: -8
                                     anchors.bottomMargin: -8
                                     hoverEnabled: true
                                     acceptedButtons: Qt.LeftButton | Qt.RightButton
-                                                                | Qt.MiddleButton
+                                                     | Qt.MiddleButton
                                     cursorShape: Qt.PointingHandCursor
                                     onClicked: function(mouse) {
+                                        // Правая кнопка — меню приложения (его
+                                        // опции: пункты и подменю кликабельны).
+                                        // Если меню нет — второе действие.
+                                        if (mouse.button === Qt.RightButton) {
+                                            root.openTrayMenu(trayIcon, modelData);
+                                            return;
+                                        }
+                                        // Средняя — второе действие, ЛКМ —
+                                        // обычный activate.
                                         if (mouse.button === Qt.MiddleButton) {
                                             modelData.secondaryActivate();
                                             return;
                                         }
-                                        if ((mouse.modifiers & Qt.ShiftModifier) !== 0) {
-                                            modelData.activate();
-                                            return;
-                                        }
-                                        if (modelData.hasMenu) {
-                                            trayMenu.menu = modelData.menu;
-                                            trayMenu.open();
-                                        } else if (mouse.button === Qt.RightButton) {
-                                            modelData.secondaryActivate();
-                                        } else {
-                                            modelData.activate();
-                                        }
+                                        modelData.activate();
                                     }
                                 }
                             }
@@ -1507,6 +1596,275 @@ ShellRoot {
                 }
             }
         }
+
+    // ═════════════════════════ МЕНЮ ТРЕЯ ══════════════════════════════════
+    // Своё меню в стиле шелла вместо платформенного QsMenuAnchor (тот требует
+    // запуска в режиме QApplication). Дерево DBusMenu раскладываем в колонки:
+    // основное меню + два уровня подменю, этого трею хватает.
+    property bool trayMenuOpen: false
+    property var trayMenuHandle: null
+    property var trayMenuPoint: null
+    property string trayMenuTitle: ""
+    property var traySubEntry: null
+    property var traySub2Entry: null
+
+    function openTrayMenu(icon, item) {
+        if (!item) return;
+        if (!item.hasMenu) { item.secondaryActivate(); return; }
+        root.trayMenuHandle = item.menu;
+        root.trayMenuTitle = item.title || item.tooltipTitle || "";
+        root.traySubEntry = null;
+        root.traySub2Entry = null;
+        root.trayMenuPoint = icon ? icon.mapToGlobal(0, 0) : Qt.point(1700, 10);
+        root.trayMenuOpen = true;
+    }
+    function closeTrayMenu() {
+        root.trayMenuOpen = false;
+        root.traySubEntry = null;
+        root.traySub2Entry = null;
+    }
+    function trayHover(entry, level) {
+        if (!entry) return;
+        if (level === 1) {
+            root.traySubEntry = entry.hasChildren ? entry : null;
+            root.traySub2Entry = null;
+        } else if (level === 2) {
+            root.traySub2Entry = entry.hasChildren ? entry : null;
+        }
+    }
+    function trayPick(entry, level) {
+        if (!entry || !entry.enabled) return;
+        if (entry.hasChildren && level < 3) {
+            if (level === 1) {
+                root.traySubEntry = entry;
+                root.traySub2Entry = null;
+            } else {
+                root.traySub2Entry = entry;
+            }
+            return;
+        }
+        entry.triggered();
+        root.closeTrayMenu();
+    }
+
+    // Одна строка меню на все три колонки: разделитель, чекбокс, стрелка
+    // подменю, hover-подсветка и клик.
+    component TrayMenuRow: Item {
+        id: trayRow
+        required property var modelData
+        property var activeEntry: null
+        signal rowHovered(var entry)
+        signal rowPicked(var entry)
+
+        height: modelData.isSeparator ? 9 : 26
+
+        Rectangle {
+            visible: trayRow.modelData.isSeparator
+            anchors.verticalCenter: parent.verticalCenter
+            x: 4
+            width: parent.width - 8
+            height: 1
+            color: root.line
+        }
+        Rectangle {
+            visible: !trayRow.modelData.isSeparator
+                     && (trayMouse.containsMouse
+                         || (trayRow.modelData.hasChildren
+                             && trayRow.activeEntry === trayRow.modelData))
+            anchors.fill: parent
+            color: "#1FFFFFFF"
+        }
+        Text {
+            visible: !trayRow.modelData.isSeparator
+            anchors.left: parent.left
+            anchors.leftMargin: 8
+            anchors.right: trayArrow.left
+            anchors.rightMargin: 6
+            anchors.verticalCenter: parent.verticalCenter
+            text: (trayRow.modelData.checkState === Qt.Checked ? "[x] "
+                  : (trayRow.modelData.buttonType !== 0 ? "[ ] " : ""))
+                  + ("" + trayRow.modelData.text).replace(/&(?=.)/g, "")
+            color: trayRow.modelData.enabled ? root.text : root.dim
+            font.family: root.fontMono
+            font.pixelSize: 11
+            elide: Text.ElideRight
+        }
+        Text {
+            id: trayArrow
+            visible: !trayRow.modelData.isSeparator
+                     && trayRow.modelData.hasChildren
+            anchors.right: parent.right
+            anchors.rightMargin: 8
+            anchors.verticalCenter: parent.verticalCenter
+            text: "\u203A"
+            color: root.muted
+            font.family: root.fontMono
+            font.pixelSize: 12
+        }
+        MouseArea {
+            id: trayMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            enabled: !trayRow.modelData.isSeparator
+                     && trayRow.modelData.enabled
+            cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+            onClicked: trayRow.rowPicked(trayRow.modelData)
+            onEntered: trayRow.rowHovered(trayRow.modelData)
+        }
+    }
+
+    QsMenuOpener { id: trayOpener; menu: root.trayMenuHandle }
+    QsMenuOpener { id: traySubOpener; menu: root.traySubEntry }
+    QsMenuOpener { id: traySub2Opener; menu: root.traySub2Entry }
+
+    PanelWindow {
+        anchors { top: true; bottom: true; left: true; right: true }
+        color: "#00000000"
+        exclusionMode: ExclusionMode.Ignore
+        WlrLayershell.layer: WlrLayer.Overlay
+        WlrLayershell.namespace: "roksi-tray-menu"
+        visible: root.trayMenuOpen
+
+        onVisibleChanged: {
+            if (!visible || !root.trayMenuPoint) return;
+            // Правый край меню — под иконкой, с клампом от края экрана.
+            trayBox.x = Math.max(4, Math.min(width - trayBox.width - 4,
+                root.trayMenuPoint.x + 20 - trayBox.width));
+            trayBox.y = Math.max(4, Math.min(height - trayBox.height - 4,
+                root.trayMenuPoint.y + 26));
+        }
+
+        MouseArea {
+            anchors.fill: parent
+            acceptedButtons: Qt.LeftButton | Qt.RightButton
+            onClicked: root.closeTrayMenu()
+        }
+
+        Rectangle {
+            id: trayBox
+            width: 250
+            height: trayCol.implicitHeight + 12
+            color: root.surface
+            border.width: 1
+            border.color: root.line
+            MouseArea { anchors.fill: parent }
+
+            Column {
+                id: trayCol
+                anchors.fill: parent
+                anchors.margins: 6
+                spacing: 0
+
+                Item {
+                    width: trayCol.width
+                    height: 18
+                    Text {
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "МЕНЮ"
+                        color: root.dim
+                        font.family: root.fontPixel
+                        font.pixelSize: 7
+                        font.letterSpacing: 1
+                    }
+                    Text {
+                        anchors.left: parent.left
+                        anchors.leftMargin: 60
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: root.trayMenuTitle
+                        color: root.muted
+                        font.family: root.fontMono
+                        font.pixelSize: 9
+                        elide: Text.ElideRight
+                        horizontalAlignment: Text.AlignRight
+                    }
+                }
+
+                Repeater {
+                    model: trayOpener.children.values
+                    delegate: TrayMenuRow {
+                        width: trayCol.width
+                        activeEntry: root.traySubEntry
+                        onRowHovered: function(e) { root.trayHover(e, 1); }
+                        onRowPicked: function(e) { root.trayPick(e, 1); }
+                    }
+                }
+
+                Text {
+                    visible: trayOpener.children.values.length === 0
+                    width: trayCol.width
+                    height: 26
+                    verticalAlignment: Text.AlignVCenter
+                    leftPadding: 8
+                    text: "пусто"
+                    color: root.dim
+                    font.family: root.fontMono
+                    font.pixelSize: 10
+                }
+            }
+        }
+
+        Rectangle {
+            id: traySubBox
+            visible: root.traySubEntry !== null
+            x: (trayBox.x + trayBox.width + 2 + width <= parent.width - 4)
+                ? trayBox.x + trayBox.width + 2
+                : Math.max(4, trayBox.x - width - 2)
+            y: trayBox.y
+            width: 230
+            height: traySubCol.implicitHeight + 12
+            color: root.surface
+            border.width: 1
+            border.color: root.line
+            MouseArea { anchors.fill: parent }
+
+            Column {
+                id: traySubCol
+                anchors.fill: parent
+                anchors.margins: 6
+                spacing: 0
+                Repeater {
+                    model: traySubOpener.children.values
+                    delegate: TrayMenuRow {
+                        width: traySubCol.width
+                        activeEntry: root.traySub2Entry
+                        onRowHovered: function(e) { root.trayHover(e, 2); }
+                        onRowPicked: function(e) { root.trayPick(e, 2); }
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            id: traySub2Box
+            visible: root.traySub2Entry !== null
+            x: (traySubBox.x + traySubBox.width + 2 + width <= parent.width - 4)
+                ? traySubBox.x + traySubBox.width + 2
+                : Math.max(4, traySubBox.x - width - 2)
+            y: traySubBox.y
+            width: 230
+            height: traySub2Col.implicitHeight + 12
+            color: root.surface
+            border.width: 1
+            border.color: root.line
+            MouseArea { anchors.fill: parent }
+
+            Column {
+                id: traySub2Col
+                anchors.fill: parent
+                anchors.margins: 6
+                spacing: 0
+                Repeater {
+                    model: traySub2Opener.children.values
+                    delegate: TrayMenuRow {
+                        width: traySub2Col.width
+                        onRowPicked: function(e) { root.trayPick(e, 3); }
+                    }
+                }
+            }
+        }
+    }
 
     // ════════════════════════════ LAUNCHER ════════════════════════════════
     // ═══════════════════════════ ДАШБОРД ═════════════════════════════════
@@ -1975,7 +2333,7 @@ ShellRoot {
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: root.volumeMute()
+                            onClicked: root.toggleVolume()
                         }
                     }
                     Item {
@@ -3893,9 +4251,9 @@ ShellRoot {
                 root.pickW = parseInt(cl[0]) || 0;
                 root.pickH = parseInt(cl[1]) || 0;
                 if (root.pickW > 0) {
-                    root.pickImg = "file:///tmp/roksi-pick.png";
+                    root.pickImg = "file://" + (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/roksi-pick/screen.png";
                     if (!pixServe.running) {
-                        pixServe.command = ["bash", "-lc", "/home/alt/.local/bin/driftshell-pixel serve"];
+                        pixServe.command = ["bash", "-lc", "$HOME/.local/bin/driftshell-pixel serve"];
                         pixServe.running = true;
                     }
                 }
@@ -4061,66 +4419,34 @@ ShellRoot {
             }
         }
     }
-    // Холд рисовалки: driftshell-hold читает клавиатуру из evdev напрямую
-    // (driftwm релиз клавиш не отдаёт) и пишет mode draw/erase/off.
-    // Никаких режимов-тоглов: зажал Super+G — рисуешь ховером, отпустил —
-    // штрихи остаются. Super+Alt+G — ластик, Super+Ctrl+G — смена цвета.
-    Process {
-        id: holdProc
-        command: ["/home/alt/.local/bin/driftshell-hold"]
-        running: true
-        stdout: StdioCollector {
-            id: holdOut
-            waitForEnd: false
-            onDataChanged: {
-                var lines = (holdOut.text || "").split("\n");
-                for (var i = lines.length - 1; i >= 0; i--) {
-                    var w = lines[i].trim().split(" ");
-                    if (w.length >= 2 && w[0] === "mode") {
-                        if (w[1] === "draw") {
-                            root.drawCommit();
-                            root.drawing = true; root.erasing = false;
-                        } else if (w[1] === "erase") {
-                            root.drawCommit();
-                            root.drawing = true; root.erasing = true;
-                        } else if (w[1] === "off") {
-                            root.drawCommit();
-                            root.drawing = false;
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-    }
+    // Рисовалка теперь на тоггле: Super+G включает/выключает режим,
+    // штрихи рисуются мышью (клик-протяжка) и привязаны к окнам.
+    // Демон driftshell-hold больше не нужен — бинды обрабатывает driftwm.
 
-    // Сторож холда: демон умирает только если нет клавиатур вообще.
-    Timer {
-        interval: 10000
-        running: true
-        repeat: true
-        onTriggered: { if (!holdProc.running) holdProc.running = true; }
-    }
-
-    // Коммит текущего штриха (релиза мыши при ховере нет — коммитим
-    // при смене режима, кусками в drawTo и тут).
+    // Коммит текущего штриха: кнопку отпустили — штрих остался.
     function drawCommit() {
         if (root.curPts.length > 0 && !root.erasing) {
             var all = root.strokes.slice();
-            all.push({ color: root.penHex(), w: 4, pts: root.curPts });
+            all.push({ color: root.penHex(), w: 4, win: root.curWin,
+                       pts: root.curPts });
             root.strokes = all;
+            root.drawDbg("commit win=" + root.curWin + " pts=" + root.curPts.length);
         }
         root.curPts = [];
+        root.curWin = -1;
+        root.strokeActive = false;
+        root.drawMismatch = false;
         drawCanvas.requestPaint();
     }
 
     // ═══════════════════════════ DRAW OVERLAY ═══════════════════════════
-    // Рисование прямо по экрану БЕЗ режимов и БЕЗ кнопок мыши: включил
-    // Super+G — просто водишь курсором, штрих тянется следом. Ластик
-    // (Super+Alt+G) тоже на наведении. Релизных биндов у driftwm нет
-    // (только tap на голые модификаторы), поэтому честное "пока держу"
-    // невозможно — выход: повторный Super+G, Super+Alt+G, Super+Ctrl+G
-    // или точка в баре. Состояние только на сессию.
+    // Режим-тоггл (Super+G): включил — рисуешь мышью как человек (зажал
+    // кнопку, провёл, отпустил), выключил — оверлей снова сквозной.
+    // Штрих, начатый на окне, хранится в координатах ЭТОГО ОКНА (смещение
+    // от центра, Y-up) и едет вместе с окном; штрих на пустом холсте — в
+    // координатах холста. Экранные точки пересчитываются из camera/zoom
+    // (driftshell-state), поэтому панорама и зум двигают рисунок вместе
+    // с содержимым.
     // Ластик стирает штрих ЦЕЛИКОМ (а не выгрызает точки — так было криво),
     // дистанция — до отрезка между соседними точками, а не до точек:
     // быстрые движения больше не проскакивают мимо.
@@ -4132,17 +4458,91 @@ ShellRoot {
         var cx = ax + t * dx - px, cy = ay + t * dy - py;
         return Math.sqrt(cx * cx + cy * cy);
     }
+    function winById(id) {
+        for (var i = 0; i < root.windows.length; i++)
+            if (root.windows[i].id === id) return root.windows[i];
+        return null;
+    }
+    function screenToCanvas(sx, sy) {
+        var z = root.zoom || 1;
+        return [(sx - drawCanvas.width / 2) / z + root.camX,
+                root.camY - (sy - drawCanvas.height / 2) / z];
+    }
+    // Окно под курсором (список приходит в порядке фокуса — верхнее первым).
+    function winAt(sx, sy) {
+        var z = root.zoom || 1;
+        for (var i = 0; i < root.windows.length; i++) {
+            var w = root.windows[i];
+            if (!w.w || !w.h) continue;
+            var x1 = (w.x - w.w / 2 - root.camX) * z + drawCanvas.width / 2;
+            var x2 = (w.x + w.w / 2 - root.camX) * z + drawCanvas.width / 2;
+            var y1 = (root.camY - (w.y + w.h / 2)) * z + drawCanvas.height / 2;
+            var y2 = (root.camY - (w.y - w.h / 2)) * z + drawCanvas.height / 2;
+            if (sx >= x1 && sx <= x2 && sy >= y1 && sy <= y2) return w;
+        }
+        return null;
+    }
+    // Экранные точки штриха; пусто — окно закрылось/пропало.
+    // frozen=true — активный штрих: пересчитываем по трансформации,
+    // замороженной в beginStroke, а не по текущей камере. Иначе запоздавший
+    // репейнт перерисовывает уже нарисованное по новой камере — линия
+    // «отстреливает» вверх/вниз на ровном месте.
+    function strokeScreenPts(s, frozen) {
+        var w = (s.win >= 0) ? root.winById(s.win) : null;
+        var wx = 0, wy = 0;
+        if (s.win >= 0) {
+            if (frozen && s.win === root.curWin) {
+                // Активный штрих: даже если окно уже уехало в новом
+                // снапшоте, держим его на замороженном месте — иначе
+                // нарисованное дёргается вместе с окном посреди линии.
+                wx = root.strokeWinX; wy = root.strokeWinY;
+            }
+            else if (w) { wx = w.x; wy = w.y; }
+            else return [];
+        }
+        var camX = frozen ? root.strokeCamX : root.camX;
+        var camY = frozen ? root.strokeCamY : root.camY;
+        var z = (frozen ? root.strokeZoom : root.zoom) || 1;
+        var out = [];
+        for (var i = 0; i < s.pts.length; i++) {
+            var cx = (s.win >= 0) ? wx + s.pts[i][0] : s.pts[i][0];
+            var cy = (s.win >= 0) ? wy + s.pts[i][1] : s.pts[i][1];
+            out.push([(cx - camX) * z + drawCanvas.width / 2,
+                      (camY - cy) * z + drawCanvas.height / 2]);
+        }
+        return out;
+    }
+    function beginStroke(sx, sy) {
+        var w = root.winAt(sx, sy);
+        root.curWin = w ? w.id : -1;
+        // Фиксируем систему координат на весь штрих: события камеры/окон,
+        // прилетающие между движениями мыши, больше не ломают линию.
+        root.strokeCamX = root.camX;
+        root.strokeCamY = root.camY;
+        root.strokeZoom = root.zoom || 1;
+        root.strokeWinX = w ? w.x : 0;
+        root.strokeWinY = w ? w.y : 0;
+        root.curPts = [];
+        root.strokeActive = true;
+        root.drawMismatch = false;
+        root.drawDbg("begin win=" + root.curWin + " at " + sx.toFixed(1) + "," + sy.toFixed(1)
+                     + " cam=" + root.camX + "," + root.camY + "@" + root.zoom
+                     + " wpos=" + root.strokeWinX + "," + root.strokeWinY);
+        root.drawTo(sx, sy);
+    }
     function eraseAt(x, y) {
         var r = 28, kept = [], i, j, changed = false;
         for (i = 0; i < root.strokes.length; i++) {
-            var s = root.strokes[i], hit = false;
-            if (s.pts.length === 1) {
-                var dx = s.pts[0][0] - x, dy = s.pts[0][1] - y;
+            var s = root.strokes[i];
+            var pts = root.strokeScreenPts(s);
+            var hit = false;
+            if (pts.length === 1) {
+                var dx = pts[0][0] - x, dy = pts[0][1] - y;
                 if (dx * dx + dy * dy <= r * r) hit = true;
             } else {
-                for (j = 0; j < s.pts.length - 1 && !hit; j++)
-                    if (root.distSeg(x, y, s.pts[j][0], s.pts[j][1],
-                                     s.pts[j + 1][0], s.pts[j + 1][1]) <= r) hit = true;
+                for (j = 0; j < pts.length - 1 && !hit; j++)
+                    if (root.distSeg(x, y, pts[j][0], pts[j][1],
+                                     pts[j + 1][0], pts[j + 1][1]) <= r) hit = true;
             }
             if (hit) changed = true;
             else kept.push(s);
@@ -4152,37 +4552,54 @@ ShellRoot {
         // ластик ничего не задевает.
         drawCanvas.requestPaint();
     }
-    // Длинный ховер-штрих коммитим кусками, иначе curPts растёт бесконечно
-    // (релиза-то нет). Стык бесшовный: последний пункт переходит дальше.
-    function drawTo(x, y) {
+    // Точка экрана → координаты штриха (окно или холст). Штрих НЕ режем на
+    // куски по дороге: частичный коммит рисовался живой камерой, а хвост —
+    // замороженной, и на стыке получался скачок. Один штрих = один объект.
+    function drawTo(sx, sy) {
+        var w = (root.curWin >= 0) ? root.winById(root.curWin) : null;
+        if (root.curWin >= 0 && !w) {
+            // Окно исчезло посреди штриха — дальше рисуем по холсту.
+            root.drawDbg("window gone mid-stroke win=" + root.curWin);
+            root.curWin = -1;
+            root.curPts = [];
+        }
+        var z = root.strokeZoom || 1;
+        var cx = (sx - drawCanvas.width / 2) / z + root.strokeCamX;
+        var cy = root.strokeCamY - (sy - drawCanvas.height / 2) / z;
+        var px = (root.curWin >= 0) ? cx - root.strokeWinX : cx;
+        var py = (root.curWin >= 0) ? cy - root.strokeWinY : cy;
         var pts = root.curPts;
+        var step = 3 / z;
         if (pts.length > 0) {
             var lx = pts[pts.length - 1][0], ly = pts[pts.length - 1][1];
-            var dx = x - lx, dy = y - ly;
-            var d = Math.sqrt(dx * dx + dy * dy), step = 3;
+            var dx = px - lx, dy = py - ly;
+            var d = Math.sqrt(dx * dx + dy * dy);
+            if (d * z > 40)
+                root.drawDbg("jump " + (d * z).toFixed(0) + "px win=" + root.curWin
+                             + " " + lx.toFixed(1) + "," + ly.toFixed(1)
+                             + " -> " + px.toFixed(1) + "," + py.toFixed(1));
             if (d > step) {
                 var n = Math.floor(d / step), k;
-                for (k = 1; k <= n; k++) pts.push([lx + dx * k / n, ly + dy * k / n]);
-            } else pts.push([x, y]);
-        } else pts.push([x, y]);
-        if (root.curPts.length >= 200) {
-            var all = root.strokes.slice();
-            all.push({ color: root.penHex(), w: 4, pts: root.curPts });
-            root.strokes = all;
-            root.curPts = [root.curPts[root.curPts.length - 1]];
-        }
+                for (k = 1; k <= n; k++)
+                    pts.push([lx + dx * k / n, ly + dy * k / n]);
+            } else if (d * z >= 0.35) {
+                // На высоком polling не копим по сотне почти одинаковых
+                // точек: шаг меньше 0.35 экранного пикселя не виден.
+                pts.push([px, py]);
+            }
+        } else pts.push([px, py]);
         drawCanvas.requestPaint();
     }
 
-    // Видимость НЕ зависит от режима: штрихи остаются на экране после
-    // отпускания клавиш. Ввод (MouseArea) — только пока держим (иначе
-    // оверлей съедал бы все клики). Очистка: клик средней кнопкой.
+    // Видимость НЕ зависит от режима: штрихи остаются на экране и после
+    // выключения рисовалки. Ввод (MouseArea) — только в режиме, иначе
+    // оверлей съедал бы все клики.
     PanelWindow {
         anchors { top: true; bottom: true; left: true; right: true }
         color: "#00000000"
         exclusionMode: ExclusionMode.Ignore
-        // Сквозной ввод, когда не рисуем: окно видно (штрихи), а клики идут
-        // мимо в приложения. Пока держим перо/ластик — полный регион (ховер).
+        // Сквозной ввод, когда режим выключен: окно видно (штрихи), а клики
+        // идут мимо в приложения. В режиме рисования — полный регион.
         // Свойство из нашего форка quickshell (WlrLayershell.passthrough).
         WlrLayershell.passthrough: !root.drawing
         visible: root.drawing || root.strokes.length > 0
@@ -4199,14 +4616,21 @@ ShellRoot {
                 function stroke(s, col) {
                     if (s.pts.length === 0) return;
                     ctx.strokeStyle = col;
-                    ctx.lineWidth = s.w;
+                    // Активный штрих живёт в замороженном зуме, готовый —
+                    // в текущем: толщина должна совпадать с его точками.
+                    ctx.lineWidth = s.w * ((s.frozen ? root.strokeZoom : root.zoom) || 1);
                     ctx.beginPath();
                     ctx.moveTo(s.pts[0][0], s.pts[0][1]);
                     for (j = 1; j < s.pts.length; j++) ctx.lineTo(s.pts[j][0], s.pts[j][1]);
                     if (s.pts.length === 1) ctx.lineTo(s.pts[0][0] + 0.5, s.pts[0][1] + 0.5);
                     ctx.stroke();
                 }
-                for (i = 0; i < root.strokes.length; i++) stroke(root.strokes[i], root.strokes[i].color);
+                for (i = 0; i < root.strokes.length; i++) {
+                    var sp = root.strokeScreenPts(root.strokes[i]);
+                    if (sp.length > 0)
+                        stroke({ w: root.strokes[i].w, pts: sp },
+                               root.strokes[i].color);
+                }
                 // Кольцо хитбокса ластика (r=28 = eraseAt): двойное — чёрное
                 // широкое + белое тонкое. На белом видно чёрное, на чёрном —
                 // белое, на сером — оба. QML-Rectangle так не умеет.
@@ -4224,8 +4648,35 @@ ShellRoot {
                     ctx.stroke();
                     ctx.restore();
                 }
-                if (root.curPts.length > 0)
-                    stroke({ w: 4, pts: root.curPts }, root.erasing ? "#00000000" : root.penHex());
+                var cp = root.curPts.length > 0
+                    ? root.strokeScreenPts({ win: root.curWin, pts: root.curPts }, true)
+                    : [];
+                if (cp.length > 0) {
+                    stroke({ w: 4, pts: cp, frozen: true },
+                           root.erasing ? "#00000000" : root.penHex());
+                    // Если живая трансформация уже уехала от замороженной,
+                    // фиксируем это в логе (переход через 2px, не каждый кадр).
+                    if (root.strokeActive) {
+                        var lp = root.strokeScreenPts({ win: root.curWin, pts: root.curPts });
+                        var md = 0;
+                        if (lp.length === cp.length) {
+                            for (var mi = 0; mi < lp.length; mi++) {
+                                var mdx = lp[mi][0] - cp[mi][0];
+                                var mdy = lp[mi][1] - cp[mi][1];
+                                var mdd = Math.sqrt(mdx * mdx + mdy * mdy);
+                                if (mdd > md) md = mdd;
+                            }
+                        }
+                        if (md > 2 && !root.drawMismatch) {
+                            root.drawMismatch = true;
+                            root.drawDbg("frozen/live mismatch " + md.toFixed(1)
+                                         + "px pts=" + cp.length + " win=" + root.curWin);
+                        } else if (md <= 2 && root.drawMismatch) {
+                            root.drawMismatch = false;
+                            root.drawDbg("frozen/live aligned again");
+                        }
+                    }
+                }
             }
         }
 
@@ -4233,18 +4684,40 @@ ShellRoot {
             anchors.fill: parent
             enabled: root.drawing
             hoverEnabled: true
-            // Кнопок НЕТ специально: ховер трекается и так, а любой клик
-            // уходит приложению под оверлеем. Очистка — Super+Shift+G.
-            acceptedButtons: Qt.NoButton
+            // Рисуем как человек: зажал кнопку — ведёшь, отпустил — штрих
+            // остался. Правая кнопка — ластик, не выходя из режима.
+            acceptedButtons: Qt.LeftButton | Qt.RightButton
             cursorShape: Qt.CrossCursor
-            // Ховер: режим уже включён холдом (Super+G / Super+Alt+G).
+            onPressed: function(mouse) {
+                root.drawX = mouse.x;
+                root.drawY = mouse.y;
+                if (root.erasing || mouse.button === Qt.RightButton)
+                    root.eraseAt(mouse.x, mouse.y);
+                else
+                    root.beginStroke(mouse.x, mouse.y);
+            }
             onPositionChanged: function(mouse) {
                 root.drawX = mouse.x;
                 root.drawY = mouse.y;
-                if (root.erasing) root.eraseAt(mouse.x, mouse.y);
-                else root.drawTo(mouse.x, mouse.y);
+                var left = (mouse.buttons & Qt.LeftButton) !== 0;
+                if (root.strokeActive && left) {
+                    root.drawTo(mouse.x, mouse.y);
+                    return;
+                }
+                // Отпускание могло потеряться (фокус/панель) — не тянем
+                // штрих к курсору после того, как кнопку уже отпустили.
+                if (root.strokeActive) root.drawCommit();
+                if (mouse.buttons & Qt.RightButton)
+                    root.eraseAt(mouse.x, mouse.y);   // правая — ластик всегда
+                else if (root.erasing && left)
+                    root.eraseAt(mouse.x, mouse.y);
+                else if (root.drawing && root.erasing)
+                    // Кольцо ластика едет за курсором и без нажатой кнопки.
+                    drawCanvas.requestPaint();
             }
-            onReleased: root.drawCommit()
+            onReleased: function(mouse) {
+                if (root.strokeActive) root.drawCommit();
+            }
         }
     }
 
@@ -4845,6 +5318,232 @@ ShellRoot {
         }
     }
 
+    // ═════════════════════════ GUI ГРОМКОСТИ ══════════════════════════════
+    // Клик по громкости в баре/дашборде. Свой попап в стиле шелла (Nord,
+    // пиксельный шрифт): ползунок, мьют и список выходных устройств.
+    PanelWindow {
+        anchors { top: true; bottom: true; left: true; right: true }
+        color: "#00000000"
+        exclusionMode: ExclusionMode.Ignore
+        WlrLayershell.layer: WlrLayer.Overlay
+        WlrLayershell.namespace: "roksi-volume"
+        visible: root.volumeOpen
+        MouseArea {
+            anchors.fill: parent
+            onClicked: root.volumeOpen = false
+        }
+
+        Rectangle {
+            id: volBox
+            width: 340
+            height: volCol.implicitHeight + 24
+            anchors.top: parent.top
+            anchors.topMargin: 44
+            anchors.right: parent.right
+            anchors.rightMargin: 12
+            radius: 0
+            color: root.surface
+            border.width: 1
+            border.color: root.line
+
+            MouseArea { anchors.fill: parent }
+
+            Column {
+                id: volCol
+                anchors.fill: parent
+                anchors.margins: 12
+                spacing: 10
+
+                Item {
+                    width: parent.width
+                    height: 22
+                    Text {
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "ЗВУК"
+                        color: root.dim
+                        font.family: root.fontPixel
+                        font.pixelSize: 9
+                        font.letterSpacing: 1
+                    }
+                    Text {
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: root.isMuted === 1 ? "ТИШИНА" : (root.vol + "%")
+                        color: root.isMuted === 1 ? root.dim : root.text
+                        font.family: root.fontPixel
+                        font.pixelSize: 11
+                    }
+                }
+
+                // Ползунок: тянем — значение в volDragValue, отпускаем — wpctl.
+                Item {
+                    id: volSlider
+                    width: parent.width
+                    height: 22
+                    property real frac: {
+                        var v = root.volDragValue >= 0 ? root.volDragValue
+                                                       : root.volNum();
+                        return Math.max(0, Math.min(1, v / 100));
+                    }
+                    Rectangle {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: parent.width
+                        height: 8
+                        color: root.bg
+                        border.width: 1
+                        border.color: root.line
+                    }
+                    Rectangle {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: parent.width * volSlider.frac
+                        height: 8
+                        color: root.isMuted === 1 ? root.dim : root.accent
+                    }
+                    Rectangle {
+                        width: 6
+                        height: 18
+                        color: root.text
+                        anchors.verticalCenter: parent.verticalCenter
+                        x: Math.max(0, Math.min(parent.width - width,
+                                                parent.width * volSlider.frac - width / 2))
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onPressed: function(mouse) {
+                            root.volDragValue = Math.round(
+                                Math.max(0, Math.min(1, mouse.x / width)) * 100);
+                        }
+                        onPositionChanged: function(mouse) {
+                            if (root.volDragValue < 0) return;
+                            root.volDragValue = Math.round(
+                                Math.max(0, Math.min(1, mouse.x / width)) * 100);
+                        }
+                        onReleased: function(mouse) {
+                            if (root.volDragValue < 0) return;
+                            var v = root.volDragValue;
+                            root.volDragValue = -1;
+                            root.setVolume(v);
+                        }
+                        onCanceled: root.volDragValue = -1
+                    }
+                }
+
+                Row {
+                    width: parent.width
+                    spacing: 8
+                    Rectangle {
+                        width: 58; height: 30
+                        color: root.bg
+                        border.width: 1; border.color: root.line
+                        Text {
+                            anchors.centerIn: parent
+                            text: "−"
+                            color: root.text
+                            font.family: root.fontPixel
+                            font.pixelSize: 14
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.volumeStep(-5)
+                        }
+                    }
+                    Rectangle {
+                        width: parent.width - 58 - 58 - 16
+                        height: 30
+                        color: root.isMuted === 1 ? "#33BF616A" : root.bg
+                        border.width: 1
+                        border.color: root.isMuted === 1 ? "#BF616A" : root.line
+                        Text {
+                            anchors.centerIn: parent
+                            text: root.isMuted === 1 ? "ВКЛЮЧИТЬ" : "MUTE"
+                            color: root.isMuted === 1 ? "#BF616A" : root.muted
+                            font.family: root.fontPixel
+                            font.pixelSize: 8
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.volumeMute()
+                        }
+                    }
+                    Rectangle {
+                        width: 58; height: 30
+                        color: root.bg
+                        border.width: 1; border.color: root.line
+                        Text {
+                            anchors.centerIn: parent
+                            text: "+"
+                            color: root.text
+                            font.family: root.fontPixel
+                            font.pixelSize: 14
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.volumeStep(5)
+                        }
+                    }
+                }
+
+                Item {
+                    width: parent.width
+                    height: 16
+                    Text {
+                        anchors.left: parent.left
+                        anchors.bottom: parent.bottom
+                        text: "ВЫХОД"
+                        color: root.dim
+                        font.family: root.fontPixel
+                        font.pixelSize: 7
+                        font.letterSpacing: 1
+                    }
+                }
+
+                Repeater {
+                    model: root.audioSinks
+                    delegate: Rectangle {
+                        required property var modelData
+                        width: volCol.width
+                        height: 34
+                        color: root.pwSink && modelData.id === root.pwSink.id
+                            ? "#2A88C0D0" : root.bg
+                        border.width: 1
+                        border.color: root.pwSink && modelData.id === root.pwSink.id
+                            ? root.accent : root.line
+                        Text {
+                            anchors.left: parent.left
+                            anchors.leftMargin: 8
+                            anchors.right: parent.right
+                            anchors.rightMargin: 8
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: modelData.description || modelData.name
+                            color: root.text
+                            font.family: root.fontMono
+                            font.pixelSize: 10
+                            elide: Text.ElideRight
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.selectSink(modelData)
+                        }
+                    }
+                }
+
+                Text {
+                    visible: root.audioSinks.length === 0
+                    text: "нет устройств вывода"
+                    color: root.dim
+                    font.family: root.fontMono
+                    font.pixelSize: 10
+                }
+            }
+        }
+    }
+
     // ── помощники ──────────────────────────────────────────────────────────
     // Живой фильтр с ранжированием: точное совпадение > префикс имени >
     // префикс слова > подстрока в команде > подстрока в имени.
@@ -5003,18 +5702,91 @@ ShellRoot {
         var v = parseInt(root.vol);
         return isNaN(v) ? 0 : v;
     }
-    function volumeUp() {
-        root.vol = "" + Math.min(100, volNum() + 2);
+
+    // ── GUI громкости (клик по громкости в баре/дашборде) ─────────────────
+    // Свой попап в стиле шелла: ползунок, мьют, выбор выходного устройства.
+    // Источник данных — PipeWire-события Quickshell, без опроса раз в секунду:
+    // громкость/мьют и список устройств приходят мгновенно.
+    property bool volumeOpen: false
+    property int volDragValue: -1     // значение ползунка, пока его тянут
+    // Только железные выходы (не потоки приложений), реактивно из PipeWire.
+    property var audioSinks: []
+    // Текущий выход по умолчанию и его аудио-интерфейс (может быть null).
+    property var pwSink: Pipewire.defaultAudioSink
+    property var pwSinkAudio: root.pwSink ? root.pwSink.audio : null
+
+    // Bind'ы нужны, чтобы audio.volume/muted были валидны.
+    PwObjectTracker { objects: root.audioSinks }
+
+    function syncVolume() {
+        var a = root.pwSinkAudio;
+        if (!a) return;
+        root.vol = "" + Math.round(Math.max(0, Math.min(1, a.volume)) * 100);
+        root.isMuted = a.muted ? 1 : 0;
+    }
+    function refreshSinks() {
+        var nodes = Pipewire.nodes.values;
+        var out = [];
+        for (var i = 0; i < nodes.length; i++) {
+            var n = nodes[i];
+            if (n && n.isSink && !n.isStream && n.audio) out.push(n);
+        }
+        root.audioSinks = out;
+    }
+
+    Connections {
+        target: Pipewire.nodes
+        function onValuesChanged() { root.refreshSinks(); }
+    }
+    Connections {
+        target: root.pwSinkAudio
+        function onVolumesChanged() { root.syncVolume(); }
+        function onMutedChanged() { root.syncVolume(); }
+    }
+    onPwSinkAudioChanged: root.syncVolume()
+    Component.onCompleted: root.refreshSinks()
+
+    function toggleVolume() { root.volumeOpen = !root.volumeOpen; }
+
+    function setVolume(pct) {
+        var v = Math.max(0, Math.min(100, Math.round(pct)));
+        var a = root.pwSinkAudio;
+        if (a) {
+            a.muted = false;
+            a.volume = v / 100;
+        }
+        // Оптимистично на этот же тик; событие PipeWire подтвердит факт.
+        root.vol = "" + v;
         root.isMuted = 0;
-        roksiSh("wpctl set-volume @DEFAULT_AUDIO_SINK@ 2%+");
     }
-    function volumeDown() {
-        root.vol = "" + Math.max(0, volNum() - 2);
-        roksiSh("wpctl set-volume @DEFAULT_AUDIO_SINK@ 2%-");
+    function volumeStep(delta) {
+        var a = root.pwSinkAudio;
+        if (!a) {
+            roksiSh("wpctl set-volume @DEFAULT_AUDIO_SINK@ "
+                + Math.abs(delta) + "%" + (delta > 0 ? "+" : "-"));
+            return;
+        }
+        root.setVolume(root.volNum() + delta);
     }
+    function selectSink(node) {
+        if (!node) return;
+        // Сначала просим PipeWire, затем переключаем дефолт и текущие потоки
+        // через pactl (проверенный путь: звук уезжает на новое устройство).
+        Pipewire.preferredDefaultAudioSink = node;
+        var name = "" + node.name;
+        if (!/^[A-Za-z0-9_.:-]+$/.test(name)) return;
+        sinkSwitchProc.exec(["bash", "-lc",
+            'pactl set-default-sink "$1"; for i in $(pactl list short sink-inputs | cut -f1); do pactl move-sink-input "$i" "$1" 2>/dev/null || true; done',
+            "bash", name]);
+    }
+    Process { id: sinkSwitchProc; command: []; running: false }
+
+    function volumeUp() { root.volumeStep(2); }
+    function volumeDown() { root.volumeStep(-2); }
     function volumeMute() {
-        root.isMuted = (root.isMuted === 1) ? 0 : 1;
-        roksiSh("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle");
+        var a = root.pwSinkAudio;
+        if (a) a.muted = !a.muted;
+        else roksiSh("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle");
     }
 
     Process {

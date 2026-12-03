@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+# driftshell-line — одна строка состояния в секунду для quickshell-бара.
+#
+# Формат: … ram_used_gb ram_total_gb wm cpu_name (две добавки — fastfetch-сведения:
+# имя композитора и модель процессора; cpu_name — всегда последнее поле)
+# Всё в QML тривиально разбирается сплитом, вся логика живёт тут — её можно
+# тестировать без запуска композитора.
+#
+# Данные берутся из /proc напрямую: ни одного внешнего зависимого пакета,
+# ни одного IPC-вызова в цикле, кроме заголовка окна.
+
+set -uo pipefail
+
+# ── чтение счётчиков CPU ────────────────────────────────────────────────
+read_cpu() {
+    # user nice system idle iowait irq softirq steal guest guest_nice
+    local -a f
+    read -r -a f < /proc/stat   # первая строка = cpu
+    local idle=$(( f[4] + f[5] ))
+    local total=0 i
+    for i in "${f[@]:1:8}"; do total=$(( total + i )); done
+    printf '%s %s\n' "$total" "$idle"
+}
+
+CPU=0
+PREV=()
+
+update_cpu() {
+    # ВАЖНО: вызывать БЕЗ command substitution. Подшелл съедает любые
+    # изменения переменных, и счётчик застрял бы на нуле: первый вызов
+    # сравнивает пустой PREV и честно отдаёт 0 каждый раз.
+    local cur=($(read_cpu))
+    if [ ${#PREV[@]} -eq 2 ]; then
+        local dt=$(( cur[0] - PREV[0] ))
+        local di=$(( cur[1] - PREV[1] ))
+        if [ "$dt" -gt 0 ]; then
+            CPU=$(( (dt - di) * 100 / dt ))
+        else
+            CPU=0
+        fi
+    fi
+    PREV=("${cur[@]}")
+}
+
+# ── память ──────────────────────────────────────────────────────────────
+mem_percent() {
+    local total avail
+    total=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+    avail=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+    [ -n "${total:-}" ] && [ -n "${avail:-}" ] && [ "$total" -gt 0 ] \
+        && printf '%d' $(( (total - avail) * 100 / total )) || printf '0'
+}
+
+# ── сеть: имя интерфейса по маршруту по умолчанию ────────────────────────
+net_iface() {
+    local dev
+    dev=$(awk '$2 == "00000000" && $3 == "00000000" {print $1; exit}' /proc/net/route)
+    [ -z "$dev" ] && dev=$(ip -o route show default 2>/dev/null | awk '{print $5; exit}')
+    printf '%s' "${dev:-off}"
+}
+
+# ── температуры: hwmon по имени драйвера ────────────────────────────────
+hwmon_temp() {
+    local h v
+    for h in /sys/class/hwmon/hwmon*; do
+        [ "$(cat "$h/name" 2>/dev/null)" = "$1" ] || continue
+        v=$(cat "$h/temp1_input" 2>/dev/null) || { printf -- '-'; return; }
+        case "$v" in ''|*[!0-9-]*) printf -- '-'; return;; esac
+        printf '%d' $(( v / 1000 ))
+        return
+    done
+    printf -- '-'
+}
+
+gpu_util() {
+    local f
+    for f in /sys/class/drm/card*/device/gpu_busy_percent; do
+        [ -r "$f" ] && { cat "$f" 2>/dev/null || printf -- '-'; return; }
+    done
+    printf -- '-'
+}
+
+ram_gb() {
+    awk '/^MemTotal:/ {t=$2} /^MemAvailable:/ {a=$2}
+         END { if (t > 0) printf "%d %d", (t-a)/1048576, t/1048576; else printf "- -" }' /proc/meminfo
+}
+
+sanitize() {  # убрать управляющие символы и табы, обрезать
+    printf '%s' "${1:-}" | tr -d '\t\n\r' | cut -c1-"${2:-48}"
+}
+
+# ── WM: владелец слушающего wayland-сокета и есть композитор ─────────────
+detect_wm() {
+    local rt=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+    local disp=${WAYLAND_DISPLAY:-wayland-0}
+    local path ino f t pid
+    case "$disp" in /*) path=$disp ;; *) path=$rt/$disp ;; esac
+    ino=$(awk -v p="$path" '$8 == p {print $7; exit}' /proc/net/unix 2>/dev/null) || return 0
+    [ -n "$ino" ] || return 0
+    for f in /proc/[0-9]*/fd/*; do
+        t=$(readlink "$f" 2>/dev/null) || continue
+        [ "$t" = "socket:[$ino]" ] || continue
+        pid=${f#/proc/}; pid=${pid%%/*}
+        cat /proc/"$pid"/comm 2>/dev/null
+        return 0
+    done
+}
+
+# ── модель процессора: из fastfetch (/proc/cpuinfo), но почищено ─────────
+cpu_name() {
+    awk -F': ' '/^model name/ {print $2; exit}' /proc/cpuinfo | sed \
+        -e 's/^[[:space:]]*//' \
+        -e 's/@.*//' \
+        -e 's/ with [^.]*Graphics//Ig' \
+        -e 's/(r)//Ig' \
+        -e 's/(tm)//Ig' \
+        -e 's/[[:space:]]CPU[[:space:]]/ /Ig' \
+        -e 's/[[:space:]]\{2,\}/ /g' \
+        -e 's/[[:space:]]*$//'
+}
+
+# Не меняются за жизнь сессии — считаем один раз до цикла.
+WM=$(detect_wm)
+CPUNAME=$(sanitize "$(cpu_name)" 40)
+
+# ── громкость: процент и флаг mute ────────────────────────────────────────
+vol_info() {
+    local out v m
+    out=$(wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null) || { printf '0 0'; return; }
+    # Формат: "Volume: 0.38" или "Volume: 0.38 [MUTED]"
+    v=$(printf '%s' "$out" | awk '{print $2}')
+    case "$out" in *MUTED*) m=1;; *) m=0;; esac
+    case "$v" in ""|*[!0-9.]*) v=0;; esac
+    printf '%d %d' "$(awk "BEGIN{printf \"%d\", ($v + 0) * 100}")" "$m"
+}
+
+PREV=()
+read_cpu >/dev/null      # прогрев: первый расчёт всегда был бы мусором
+sleep 0.3
+
+while :; do
+    update_cpu
+    cpu=$(sanitize "$CPU" 3)
+    mem=$(sanitize "$(mem_percent)" 3)
+    net=$(sanitize "$(net_iface)" 12)
+    # Только метрики: заголовок теперь прилетает мгновенно через
+    # driftshell-state (T-строки из subscribe), дёргать jq тут не нужно.
+    set -- $(vol_info); vol=${1:-0}; muted=${2:-0}
+    # Индикатор записи: файл состояния может остаться "1", если wf-recorder
+    # умер (OOM, SIGKILL, logout). Проверяем PID и comm — одного kill -0
+    # мало, номер процесса переиспользуется. Найденный труп чиним здесь же,
+    # чтобы красная точка не врала вечно.
+    rec=0
+    if [ "$(cat "$HOME/.cache/roksi/recording" 2>/dev/null)" = 1 ]; then
+        rpid=$(cat "$HOME/.cache/roksi/recorder.pid" 2>/dev/null)
+        if [ -n "$rpid" ] && kill -0 "$rpid" 2>/dev/null \
+           && [ "$(cat "/proc/$rpid/comm" 2>/dev/null)" = wf-recorder ]; then
+            rec=1
+        else
+            printf '0' > "$HOME/.cache/roksi/recording"
+            rm -f "$HOME/.cache/roksi/recorder.pid"
+        fi
+    fi
+    ctemp=$(hwmon_temp k10temp)
+    gtemp=$(hwmon_temp amdgpu)
+    gutil=$(gpu_util)
+    read -r ramused ramtotal < <(ram_gb)
+    printf '%s %s %s %s %s %s %s %s %s %s %s %s %s\n' \
+        "$cpu" "$mem" "$net" "$vol" "$muted" "$rec" \
+        "$ctemp" "$gtemp" "$gutil" "$ramused" "$ramtotal" \
+        "${WM:--}" "${CPUNAME:--}"
+    sleep 1
+done

@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Недавние приложения для пикера Rocksy: персистентный топ (переживает ребуты).
+#   driftshell-recent list        — exec-строки, сначала свежие
+#   driftshell-recent add <exec>  — поднять наверх (дедуп, максимум 8)
+# Хранилище: ~/.local/share/roksi/recent (не кеш — не чистится).
+
+set -uo pipefail
+
+F="$HOME/.local/share/roksi/recent"
+MAX=8
+mkdir -p "$(dirname "$F")"
+[ -f "$F" ] || : > "$F"
+
+case "${1:-}" in
+    list)
+        cat "$F" 2>/dev/null || true
+        ;;
+    add)
+        shift
+        [ $# -ge 1 ] || exit 1
+        item="$*"
+        tmp=$(mktemp) || exit 1
+        {
+            printf '%s\n' "$item"
+            grep -vxF -- "$item" "$F" 2>/dev/null || true
+        } | head -n "$MAX" > "$tmp"
+        mv "$tmp" "$F"
+        ;;
+    *)
+        echo "usage: driftshell-recent list|add <exec>" >&2
+        exit 1
+        ;;
+esac

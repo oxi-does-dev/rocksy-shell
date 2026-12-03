@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Скриншот области (Super+Shift+S).
+# Левая кнопка (slurp rc=0): регион -> ~/Pictures/<дата>.png + буфер обмена.
+# Esc / правая кнопка (slurp rc!=0): отмена без последствий.
+
+set -uo pipefail
+
+DIR="$HOME/Pictures"
+mkdir -p "$DIR"
+
+if ! geo=$(slurp -d 2>/dev/null); then
+    # Esc / пкм — просто отмена, ничего не открываем.
+    exit 0
+fi
+
+f="$DIR/shot-$(date +%Y%m%d-%H%M%S).png"
+if grim -g "$geo" "$f" 2>/dev/null; then
+    wl-copy < "$f"
+else
+    rm -f "$f"
+    exit 1
+fi
