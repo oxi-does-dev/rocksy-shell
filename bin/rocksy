@@ -192,7 +192,7 @@ check_cfg() {
 }
 
 status() {
-    local pids ver vout errs h missing=0
+    local pids ver vout errs h missing=0 wmdisp desk wmpid envdump
     echo "rocksy — статус"
     printf '  конфиг:      %s\n' "$CFG"
     printf '  quickshell:  %s\n' "${QS_BIN:-—}"
@@ -237,8 +237,24 @@ status() {
     else
         printf '  gamma:       не запущен (поднимется при первом --set)\n'
     fi
-    printf '  композитор:  %s / %s\n' \
-        "${XDG_CURRENT_DESKTOP:-?}" "${WAYLAND_DISPLAY:-?}"
+    # Wayland-переменные есть не у всех вызывающих: opencode-serve и другие
+    # systemd-юниты стартуют вне графической сессии. Для status берём их
+    # из окружения самого композитора.
+    wmdisp=${WAYLAND_DISPLAY:-}
+    desk=${XDG_CURRENT_DESKTOP:-}
+    if [ -z "$wmdisp" ] || [ -z "$desk" ]; then
+        wmpid=$(pgrep -x driftwm | head -1)
+        [ -n "$wmpid" ] || wmpid=$(pgrep -x oxide | head -1)
+        if [ -n "$wmpid" ]; then
+            envdump=$(tr '\0' '\n' < "/proc/$wmpid/environ" 2>/dev/null || true)
+            [ -n "$wmdisp" ] || wmdisp=$(printf '%s\n' "$envdump" \
+                | sed -n 's/^WAYLAND_DISPLAY=//p' | head -1)
+            [ -n "$desk" ] || desk=$(printf '%s\n' "$envdump" \
+                | sed -n 's/^XDG_CURRENT_DESKTOP=//p' | head -1)
+            [ -n "$desk" ] || desk=$(cat "/proc/$wmpid/comm" 2>/dev/null || true)
+        fi
+    fi
+    printf '  композитор:  %s / %s\n' "${desk:-?}" "${wmdisp:-?}"
 }
 
 signal_panel() {
