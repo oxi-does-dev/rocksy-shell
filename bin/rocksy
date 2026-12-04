@@ -238,12 +238,13 @@ status() {
         printf '  gamma:       не запущен (поднимется при первом --set)\n'
     fi
     # Wayland-переменные есть не у всех вызывающих: opencode-serve и другие
-    # systemd-юниты стартуют вне графической сессии. Для status берём их
-    # из окружения самого композитора.
+    # systemd-юниты стартуют вне графической сессии. Берём их из окружения
+    # шелла (он точно в сессии), затем композитора, затем — по имени сокета.
     wmdisp=${WAYLAND_DISPLAY:-}
     desk=${XDG_CURRENT_DESKTOP:-}
     if [ -z "$wmdisp" ] || [ -z "$desk" ]; then
-        wmpid=$(pgrep -x driftwm | head -1)
+        wmpid=$(shell_pids | head -1)
+        [ -n "$wmpid" ] || wmpid=$(pgrep -x driftwm | head -1)
         [ -n "$wmpid" ] || wmpid=$(pgrep -x oxide | head -1)
         if [ -n "$wmpid" ]; then
             envdump=$(tr '\0' '\n' < "/proc/$wmpid/environ" 2>/dev/null || true)
@@ -251,7 +252,14 @@ status() {
                 | sed -n 's/^WAYLAND_DISPLAY=//p' | head -1)
             [ -n "$desk" ] || desk=$(printf '%s\n' "$envdump" \
                 | sed -n 's/^XDG_CURRENT_DESKTOP=//p' | head -1)
-            [ -n "$desk" ] || desk=$(cat "/proc/$wmpid/comm" 2>/dev/null || true)
+        fi
+        if [ -z "$wmdisp" ]; then
+            wmdisp=$(ls -1 "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"/wayland-* 2>/dev/null \
+                | grep -v '\.lock$' | sed 's#.*/##' | head -1)
+        fi
+        if [ -z "$desk" ]; then
+            pgrep -x driftwm >/dev/null && desk=driftwm
+            pgrep -x oxide >/dev/null && desk=oxide
         fi
     fi
     printf '  композитор:  %s / %s\n' "${desk:-?}" "${wmdisp:-?}"
