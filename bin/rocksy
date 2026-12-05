@@ -280,7 +280,10 @@ gamma_cmd() {
     [ -x "$g" ] || die "нет $g"
     arg="${1:-}"
     cur=$(cat "$HOME/.cache/roksi/gamma" 2>/dev/null || true)
-    case "$cur" in ''|*[!0-9]*) cur=100 ;; esac
+    case "$cur" in
+        ''|*[!0-9]*) cur=100 ;;
+        *) cur=$((10#$cur)) ;;
+    esac
     if [ -z "$arg" ]; then
         printf 'гамма: %s%% (100 = без изменений)\n' "$cur"
         return 0
@@ -289,6 +292,7 @@ gamma_cmd() {
         +*|-*)
             delta=${arg#[-+]}
             case "$delta" in ''|*[!0-9]*) die "gamma: ожидается число" ;; esac
+            delta=$((10#$delta))
             if [ "${arg#-}" != "$arg" ]; then
                 cur=$((cur - delta))
             else
@@ -297,7 +301,7 @@ gamma_cmd() {
             ;;
         *)
             case "$arg" in *[!0-9]*) die "gamma: ожидается число 10..100" ;; esac
-            cur="$arg"
+            cur=$((10#$arg))
             ;;
     esac
     [ "$cur" -lt 10 ] && cur=10
