@@ -57,5 +57,7 @@ screen, а upstream Quickshell закрывает `PanelWindow` навсегда
 
 ## Настройки
 `~/.config/roksi/settings.conf` (KEY=0/1), панель — `rocksy settings`.
-Гамма монитора: `roksi-gamma --set 25` (100 = без изменений), значение
-хранится в `~/.cache/roksi/gamma`; шелл поднимает демон при первом изменении.
+Гамма монитора: `rocksy gamma 25` (обёртка над `roksi-gamma --set 25`),
+`rocksy gamma +5`/`-5` — относительно, `rocksy gamma` — показать текущую.
+100 = без изменений, значение хранится в `~/.cache/roksi/gamma`; шелл
+поднимает демон при первом изменении. Текущая гамма видна в `rocksy status`.

@@ -19,6 +19,13 @@
 #   rocksy colorpicker  — открыть пикер цвета
 #   rocksy screenshot   — скриншот области (левая — файл+буфер, Esc/пкм — отмена)
 #   rocksy record       — старт/стоп записи экрана
+#   rocksy gamma [N]    — показать/задать гамму (N, +N или -N; 100 = норма)
+#   rocksy calendar     — открыть/закрыть календарь
+#   rocksy dash         — открыть/закрыть дашборд
+#   rocksy player       — открыть/закрыть плеер
+#   rocksy volume       — показать/скрыть OSD громкости
+#   rocksy wallpaper    — сменить обои
+#   rocksy lock         — заблокировать сессию
 #
 # Переменные: ROCKSY_CONFIG, ROCKSY_LOG, QUICKSHELL_BIN.
 
@@ -192,7 +199,7 @@ check_cfg() {
 }
 
 status() {
-    local pids ver vout errs h missing=0 wmdisp desk wmpid envdump
+    local pids ver vout errs h missing=0 wmdisp desk wmpid envdump gval
     echo "rocksy — статус"
     printf '  конфиг:      %s\n' "$CFG"
     printf '  quickshell:  %s\n' "${QS_BIN:-—}"
@@ -232,10 +239,13 @@ status() {
         printf '  clipd:       %s\n' \
             "$(systemctl --user is-active driftshell-clipd.service 2>/dev/null || true)"
     fi
+    gval=$(cat "$HOME/.cache/roksi/gamma" 2>/dev/null || true)
+    case "$gval" in ''|*[!0-9]*) gval=100 ;; esac
     if pgrep -x roksi-gamma >/dev/null 2>&1; then
-        printf '  gamma:       pid %s\n' "$(pgrep -x roksi-gamma | tr '\n' ' ' | sed 's/ $//')"
+        printf '  gamma:       %s%% (pid %s)\n' "$gval" \
+            "$(pgrep -x roksi-gamma | tr '\n' ' ' | sed 's/ $//')"
     else
-        printf '  gamma:       не запущен (поднимется при первом --set)\n'
+        printf '  gamma:       %s%% (демон не запущен; поднимется при --set)\n' "$gval"
     fi
     # Wayland-переменные есть не у всех вызывающих: opencode-serve и другие
     # systemd-юниты стартуют вне графической сессии. Берём их из окружения
@@ -265,13 +275,44 @@ status() {
     printf '  композитор:  %s / %s\n' "${desk:-?}" "${wmdisp:-?}"
 }
 
+gamma_cmd() {
+    local g="$BIN/roksi-gamma" arg cur delta
+    [ -x "$g" ] || die "нет $g"
+    arg="${1:-}"
+    cur=$(cat "$HOME/.cache/roksi/gamma" 2>/dev/null || true)
+    case "$cur" in ''|*[!0-9]*) cur=100 ;; esac
+    if [ -z "$arg" ]; then
+        printf 'гамма: %s%% (100 = без изменений)\n' "$cur"
+        return 0
+    fi
+    case "$arg" in
+        +*|-*)
+            delta=${arg#[-+]}
+            case "$delta" in ''|*[!0-9]*) die "gamma: ожидается число" ;; esac
+            if [ "${arg#-}" != "$arg" ]; then
+                cur=$((cur - delta))
+            else
+                cur=$((cur + delta))
+            fi
+            ;;
+        *)
+            case "$arg" in *[!0-9]*) die "gamma: ожидается число 10..100" ;; esac
+            cur="$arg"
+            ;;
+    esac
+    [ "$cur" -lt 10 ] && cur=10
+    [ "$cur" -gt 100 ] && cur=100
+    "$g" --set "$cur" || return 1
+    printf 'гамма: %s%%\n' "$cur"
+}
+
 signal_panel() {
     [ -x "$BIN/driftshell-signal" ] || die "нет $BIN/driftshell-signal"
     "$BIN/driftshell-signal" "$1"
 }
 
 usage() {
-    sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,/^$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
 }
 
 case "${1:-}" in
@@ -326,7 +367,7 @@ case "${1:-}" in
         usage
         exit 0
         ;;
-    clipboard|emoji|launcher|settings|ai)
+    clipboard|emoji|launcher|settings|ai|calendar|dash|player|volume|wallpaper|lock)
         signal_panel "$1"
         exit 0
         ;;
@@ -334,6 +375,10 @@ case "${1:-}" in
         # сигнал шелла называется коротко "color" (см. shell.qml)
         signal_panel color
         exit 0
+        ;;
+    gamma)
+        gamma_cmd "${2:-}"
+        exit $?
         ;;
     screenshot)
         [ -x "$BIN/driftshell-shot" ] || die "нет $BIN/driftshell-shot"

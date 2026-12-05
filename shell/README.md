@@ -39,6 +39,10 @@ Shortcut срабатывает только в фокусе, а панели la
 | `SUPER+SHIFT+R`, `SUPER+ALT+R` | запись экрана вкл/выкл |
 | `SUPER+L` | блокировка (swaylock) |
 
+Те же панели можно открыть из терминала: `rocksy calendar`, `rocksy dash`,
+`rocksy player`, `rocksy volume`, `rocksy wallpaper`, `rocksy lock`;
+гамма монитора — `rocksy gamma [N|+N|-N]`.
+
 Escape внутри панелей не работает по той же причине — панели не получают
 клавиатурный фокус. Закрытие: Enter, клик по пункту или мимо панели.
 
