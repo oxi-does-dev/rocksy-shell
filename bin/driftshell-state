@@ -29,7 +29,7 @@ stream() {
         | ($s.layout_short // "-") as $lay
         | ([$s.windows // [] | .[] | "\(.id) \(.app_id // "-") \(if .is_focused then 1 else 0 end) \(.frame // 0) \(.frame_size // 0) \(.position[0] // 0) \(.position[1] // 0) \(.size[0] // 0) \(.size[1] // 0) \((.title // "") | explode | map(if . == 10 or . == 30 or . == 31 then 32 else . end) | implode)"] | join("\u001e")) as $ws
         | (([$s.windows // [] | .[] | select(.is_focused)][0] | .title) // "") as $t
-        | "\($lay)\u001f\($ws)\u001f\($t)\u001f\($s.camera[0] // 0) \($s.camera[1] // 0) \($s.zoom // 1)\u001f\($s.workspace // 0)\u001f\($s.workspace_count // 0)"
+        | "\($lay)\u001f\($ws)\u001f\($t)\u001f\($s.camera[0] // 0) \($s.camera[1] // 0) \($s.zoom // 1)\u001f\($s.workspace // 0)\u001f\($s.workspace_count // 0)\u001f\($s.version // 0)"
         ' 2>/dev/null | awk '
         { if ($0 != "" && $0 != last) { print; fflush() }; last = $0 }'
 }

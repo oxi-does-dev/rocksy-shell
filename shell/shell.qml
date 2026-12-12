@@ -106,6 +106,7 @@ ShellRoot {
     // у композитора нет такой модели (driftwm), бар рисует точки кадров.
     property int wsCurrent: 0
     property int wsCount: 0
+    property int stateVerShown: 0
     // Занятость пространств для полосы: { "<номер>": <окон> }.
     property var wsCounts: ({})
     // Обои: список ~/Pictures/wallpapers/*.png и сохранённый выбор
@@ -588,6 +589,16 @@ ShellRoot {
         if (parts.length >= 6) {
             var wcnt = parseInt(parts[5]);
             if (isFinite(wcnt)) root.wsCount = wcnt;
+        }
+        // Версия формата снапшота: oxide шлёт 1, driftwm — поле отсутствует (0).
+        // Неизвестная версия — только предупреждение: парсер ниже терпит
+        // лишнее и недостающее, но молча есть кашу он не должен.
+        if (parts.length >= 7) {
+            var sver = parseInt(parts[6]);
+            if (isFinite(sver) && sver > 1 && root.stateVerShown !== sver) {
+                root.stateVerShown = sver;
+                console.log("STATEVER unknown snapshot version " + sver + " (expected <=1)");
+            }
         }
         // Камера активного выхода: без неё штрихи не привязать к окнам.
         if (parts.length >= 4) {
