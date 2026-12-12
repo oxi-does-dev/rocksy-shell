@@ -36,7 +36,7 @@ gawk -F= '
 FNR == 1 { hidden=0; name=""; exec=""; icon=""; got_n=0; got_e=0; got_i=0 }
 /^NoDisplay=(true|TRUE)$/ { hidden=1 }
 /^OnlyShowIn=.*KDE;/ { hidden=1 }
-/^Name[^=]*=/ && !got_n { name=substr($0, index($0, "=")+1); got_n=1 }
+/^Name=/ && !got_n { name=substr($0, index($0, "=")+1); got_n=1 }
 /^Exec=/ && !got_e { exec=substr($0, index($0, "=")+1); got_e=1 }
 /^Icon=/ && !got_i { icon=substr($0, index($0, "=")+1); got_i=1 }
 ENDFILE {

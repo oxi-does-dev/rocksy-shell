@@ -12,6 +12,7 @@ case "${1:-}" in
 esac
 
 cp "$HOME/.config/quickshell/roksi/shell.qml" shell/
+cp "$HOME/.config/quickshell/roksi/emoji-data.js" shell/
 cp "$HOME/.config/quickshell/roksi/README.md" shell/README.md
 cp "$HOME/bin/rocksy" bin/rocksy
 

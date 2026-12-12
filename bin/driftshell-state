@@ -9,7 +9,7 @@
 # Протокол: ОДИН снапшот — ОДНА строка. Разделитель \x1f (unit separator,
 # в jq пишется как \u001f): заголовки окон содержат пробелы, | и ; —
 # любой видимый разделитель рано или поздно встретится в заголовке.
-#   <layout>\x1f<W entries через \x1e>\x1f<title>\x1f<camera>
+#   <layout>\x1f<W entries через \x1e>\x1f<title>\x1f<camera>\x1f<workspace>\x1f<workspace_count>
 # где W entry = "<id> <app_id> <focused 0|1> <frame> <frame_size> <x> <y> <w> <h> <title>"
 # (title — до конца записи, разделители внутри заголовка вычищены)
 # (x/y — центр видимого кадра в координатах холста, Y-up; w/h — размер)
@@ -29,7 +29,7 @@ stream() {
         | ($s.layout_short // "-") as $lay
         | ([$s.windows // [] | .[] | "\(.id) \(.app_id // "-") \(if .is_focused then 1 else 0 end) \(.frame // 0) \(.frame_size // 0) \(.position[0] // 0) \(.position[1] // 0) \(.size[0] // 0) \(.size[1] // 0) \((.title // "") | explode | map(if . == 10 or . == 30 or . == 31 then 32 else . end) | implode)"] | join("\u001e")) as $ws
         | (([$s.windows // [] | .[] | select(.is_focused)][0] | .title) // "") as $t
-        | "\($lay)\u001f\($ws)\u001f\($t)\u001f\($s.camera[0] // 0) \($s.camera[1] // 0) \($s.zoom // 1)"
+        | "\($lay)\u001f\($ws)\u001f\($t)\u001f\($s.camera[0] // 0) \($s.camera[1] // 0) \($s.zoom // 1)\u001f\($s.workspace // 0)\u001f\($s.workspace_count // 0)"
         ' 2>/dev/null | awk '
         { if ($0 != "" && $0 != last) { print; fflush() }; last = $0 }'
 }

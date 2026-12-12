@@ -7,7 +7,7 @@
 ```
 ~/.config/quickshell/roksi/shell.qml   весь QML (один файл)
 ~/.local/bin/driftshell-line           метрики, раз в секунду
-~/.local/bin/driftshell-state          окна/камера/раскладка (wm-msg subscribe)
+~/.local/bin/driftshell-state          окна/камера/раскладка/активное пространство (wm-msg subscribe)
 ~/.local/bin/driftshell-apps           список .desktop для лаунчера
 ~/.local/bin/driftshell-signal         файловый IPC от биндов композитора
 ~/.local/bin/driftshell-clip           мост к cliphist (list/copy/show/thumbs)

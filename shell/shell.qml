@@ -36,6 +36,7 @@ import Quickshell.Services.Pam
 import Quickshell.Widgets
 import Quickshell.Wayland._WlrLayerShell
 import Quickshell.Wayland
+import "emoji-data.js" as EmojiData
 
 ShellRoot {
     id: root
@@ -49,8 +50,33 @@ ShellRoot {
     readonly property color text:      "#ECEFF4"
     readonly property color muted:     "#D8DEE9"
     readonly property color dim:       "#4C566A"
-    readonly property string fontPixel: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
-    readonly property string fontMono: "JetBrainsMono Nerd Font, monospace"
+    readonly property string fontPixel: "Monocraft, Press Start 2P, JetBrainsMono Nerd Font, monospace"
+    readonly property string fontMono: "Monocraft, JetBrainsMono Nerd Font, monospace"
+
+    // ── настройки индикатора пространств ──────────────────────────────────
+    // Всё оформление полосы собрано здесь; WorkspaceStrip получает готовый
+    // style и не знает ни о палитре, ни о путях к командам.
+    readonly property var wsBarStyle: ({
+        cellWidth: 18,
+        cellHeight: 18,
+        cellRadius: 4,
+        cellSpacing: 3,
+        borderWidth: 1,
+        hitHeight: 36,
+        labelSize: 9,
+        labelFamily: root.fontPixel,
+        idleTextOpacity: 0.5,
+        activeFill: root.accent,
+        activeText: root.bg,
+        busyFill: root.line,
+        busyText: root.text,
+        busyBorder: root.line,
+        idleText: root.muted,
+        idleBorder: root.dim,
+        hoverBorder: root.accent
+    })
+    // Единая точка для клиента wm-msg (oxide или driftwm — по сокету).
+    readonly property string wmMsg: "$HOME/.local/bin/wm-msg"
 
     // ── состояние ──────────────────────────────────────────────────────────
     property string cpu: "—"
@@ -76,6 +102,12 @@ ShellRoot {
     property string winSig: ""        // подпись windows, чтобы не репейнтить зря
     // Кадры кассеты: [{n, count, focused, id, apps, titles}] — бар и дашборд
     property var frames: []
+    // oxide: активное рабочее пространство (1-based) и их число. 0 —
+    // у композитора нет такой модели (driftwm), бар рисует точки кадров.
+    property int wsCurrent: 0
+    property int wsCount: 0
+    // Занятость пространств для полосы: { "<номер>": <окон> }.
+    property var wsCounts: ({})
     // Обои: список ~/Pictures/wallpapers/*.png и сохранённый выбор
     property var walls: []
     property int wallIdx: -1
@@ -237,8 +269,18 @@ ShellRoot {
             if (f.titles[i] && f.titles[i].length > 0) out.push(f.titles[i]);
         return out.length > 0 ? out.join(" · ") : f.apps.join(" · ");
     }
+    function wsGo(n) {
+        if (n < 1 || n > root.wsCount || n === root.wsCurrent) return;
+        root.roksiSh(root.wmMsg + " action workspace " + n);
+    }
+    function wsStep(direction) {
+        if (root.wsCount < 2 || root.wsCurrent < 1 || !direction) return;
+        // direction: -1 — предыдущее, +1 — следующее, по кругу.
+        var n = ((root.wsCurrent - 1 + direction + root.wsCount) % root.wsCount) + 1;
+        root.wsGo(n);
+    }
     function dashFocus(id) {
-        root.roksiSh("$HOME/.local/bin/wm-msg focus --id " + id);
+        root.roksiSh(root.wmMsg + " focus --id " + id);
         root.dashOpen = false;
     }
     function dashAi() { root.dashOpen = false; root.aiOpen = true; }
@@ -536,6 +578,16 @@ ShellRoot {
         if (parts.length < 3) return;
         root.layout = (parts[0] !== "-") ? parts[0] : "";
         root.title = parts[2];
+        // oxide добавляет номер активного пространства и их число; у
+        // driftwm этих полей нет — остаются нули и старое поведение.
+        if (parts.length >= 5) {
+            var wcur = parseInt(parts[4]);
+            if (isFinite(wcur)) root.wsCurrent = wcur;
+        }
+        if (parts.length >= 6) {
+            var wcnt = parseInt(parts[5]);
+            if (isFinite(wcnt)) root.wsCount = wcnt;
+        }
         // Камера активного выхода: без неё штрихи не привязать к окнам.
         if (parts.length >= 4) {
             var cam = parts[3].split(" ");
@@ -622,6 +674,11 @@ ShellRoot {
         for (var fk in fmap) fl.push(fmap[fk]);
         fl.sort(function(a, b) { return a.n - b.n; });
         root.frames = fl;
+        // Отдельная карта занятости: WorkspaceStrip не зависит от формата
+        // кадров driftwm и знает только «номер → окон».
+        var counts = ({});
+        for (var fi = 0; fi < fl.length; fi++) counts[fl[fi].n] = fl[fi].count;
+        root.wsCounts = counts;
     }
 
     // Хвост файла сигналов от driftwm (Super-тап и др.): каждая строка —
@@ -754,7 +811,7 @@ ShellRoot {
     property string aiLineBuf: ""
     // Модель: OpenCode Zen Free, список актуальных бесплатных (обновлён 2026-10).
     // flag — id для ROKSI_MODEL, name — как показываем в пикере.
-    property string aiModelFlag: "big-pickle"
+    property string aiModelFlag: "deepseek-v4.1-flash-free"
     property bool aiModelOpen: false
     property var aiModels: [
         { flag: "big-pickle", name: "Big Pickle" },
@@ -1197,7 +1254,7 @@ ShellRoot {
                     text: "◆"
                     color: root.accent
                     font.pixelSize: 13
-                    font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                    font.family: root.fontPixel
                     font.weight: Font.DemiBold
                     MouseArea {
                         anchors.fill: parent
@@ -1241,14 +1298,27 @@ ShellRoot {
                         }
                     }
                 }
-                // ── кадры кассеты ──────────────────────────────────
-                // Один знак = кадр по порядку ленты: точка — один кадр,
-                // «капсула» — кадр с несколькими окнами (совмещённые).
-                // Активный кадр — акцентный. Клик — перейти на кадр.
-                // Если кадров много, точки не влезают — показываем "n/N".
+                // ── рабочие пространства ───────────────────────────
+                // Вся отрисовка и попадание мыши — в WorkspaceStrip.qml;
+                // здесь только данные и команды. Линейка включается, когда
+                // композитор отдаёт workspace_count (oxide), иначе ниже
+                // остаётся лента кадров driftwm.
+                WorkspaceStrip {
+                    Layout.alignment: Qt.AlignVCenter
+                    visible: root.wsCount > 0
+                    style: root.wsBarStyle
+                    current: root.wsCurrent
+                    count: root.wsCount
+                    windowCounts: root.wsCounts
+                    onActivated: function(workspace) { root.wsGo(workspace); }
+                    onStepped: function(direction) { root.wsStep(direction); }
+                }
+                // driftwm: модель кадров без номера активного пространства —
+                // прежняя лента точек (точка/капсула, клик по окну кадра).
                 Row {
                     Layout.alignment: Qt.AlignVCenter
-                    visible: root.frames.length > 0 && root.frames.length <= 20
+                    visible: root.wsCount === 0 && root.frames.length > 0
+                             && root.frames.length <= 20
                     spacing: 4
                     Repeater {
                         model: root.frames
@@ -1266,7 +1336,7 @@ ShellRoot {
                                 anchors.bottomMargin: -12
                                 hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: root.roksiSh("$HOME/.local/bin/wm-msg focus --id "
+                                onClicked: root.roksiSh(root.wmMsg + " focus --id "
                                                         + modelData.id)
                             }
                         }
@@ -1274,7 +1344,7 @@ ShellRoot {
                 }
                 Text {
                     Layout.alignment: Qt.AlignVCenter
-                    visible: root.frames.length > 20
+                    visible: root.wsCount === 0 && root.frames.length > 20
                     text: {
                         if (root.frames.length === 0) return "";
                         var cur = 1;
@@ -1283,7 +1353,7 @@ ShellRoot {
                         return cur + "/" + root.frames.length;
                     }
                     color: root.muted
-                    font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                    font.family: root.fontPixel
                     font.pixelSize: 10
                 }
 
@@ -1291,7 +1361,7 @@ ShellRoot {
                     Layout.maximumWidth: 300
                     text: root.title
                     color: root.muted
-                    font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                    font.family: root.fontPixel
                     font.pixelSize: 11
                     elide: Text.ElideRight
                 }
@@ -1306,14 +1376,14 @@ ShellRoot {
                         text: "|"
                         color: root.dim
                         font.pixelSize: 11
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                     }
                     Text {
                         id: trackText
                         Layout.maximumWidth: 280
                         text: root.trackLabel()
                         color: root.text
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                         font.pixelSize: 11
                         elide: Text.ElideRight
                         MouseArea {
@@ -1343,7 +1413,7 @@ ShellRoot {
                 }
                 text: root.clock
                 color: root.text
-                font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                font.family: root.fontPixel
                 font.pixelSize: 12
                 font.weight: Font.DemiBold
                 MouseArea {
@@ -1416,7 +1486,7 @@ ShellRoot {
                         text: "assign…"
                         color: root.accent
                         font.pixelSize: 10
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                     }
                     // Индикатор записи: виден, только пока идёт запись.
                     // Клик останавливает. Это не болтовня, а состояние,
@@ -1426,7 +1496,7 @@ ShellRoot {
                         text: "●"
                         color: "#BF616A"
                         font.pixelSize: 13
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                         MouseArea {
                             anchors.fill: parent
                             anchors.topMargin: -14
@@ -1460,7 +1530,7 @@ ShellRoot {
                         text: "●"
                         color: root.erasing ? "#ECEFF4" : root.penHex()
                         font.pixelSize: 13
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                         MouseArea {
                             anchors.fill: parent
                             anchors.topMargin: -14
@@ -1480,20 +1550,20 @@ ShellRoot {
                     Text {
                         text: "󰍛 " + root.mem + "%"
                         color: root.muted
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                         font.pixelSize: 11
                     }
                     Text {
                         text: "󰻥 " + root.cpu + "%"
                         color: root.muted
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                         font.pixelSize: 11
                     }
                     Text {
                         visible: root.setShowNet === 1
                         text: "󰤨 " + root.net
                         color: root.muted
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                         font.pixelSize: 11
                     }
                     // Индикатор раскладки полезен: по нему видно, что Caps
@@ -1505,7 +1575,7 @@ ShellRoot {
                             anchors.centerIn: parent
                             text: root.layout.toUpperCase() || "?"
                             color: root.layout === "ru" ? root.bg : root.muted
-                            font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                            font.family: root.fontPixel
                             font.pixelSize: 10
                             font.weight: Font.Bold
                         }
@@ -1522,7 +1592,7 @@ ShellRoot {
                     Text {
                         text: (root.isMuted === 1 ? "\u2014 " : "\u266a ") + root.vol + "%"
                         color: root.isMuted === 1 ? root.dim : root.muted
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                         font.pixelSize: 11
                         MouseArea {
                             anchors.fill: parent
@@ -1557,6 +1627,8 @@ ShellRoot {
                             delegate: Item {
                                 id: trayIcon
                                 required property var modelData
+                                required property int index
+                                readonly property bool last: index === SystemTray.items.values.length - 1
                                 width: 20
                                 height: 20
                                 IconImage {
@@ -1569,6 +1641,10 @@ ShellRoot {
                                     anchors.fill: parent
                                     anchors.topMargin: -8
                                     anchors.bottomMargin: -8
+                                    // Последняя иконка добирает хитбокс до
+                                    // правого края экрана (RowLayout стоит
+                                    // с отступом 14).
+                                    anchors.rightMargin: trayIcon.last ? -14 : 0
                                     hoverEnabled: true
                                     acceptedButtons: Qt.LeftButton | Qt.RightButton
                                                      | Qt.MiddleButton
@@ -2967,7 +3043,7 @@ ShellRoot {
                         text: "Поиск приложений…  (Enter — запустить, клик мимо — закрыть)"
                         color: root.dim
                         font.pixelSize: 14
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                     }
 
                     TextInput {
@@ -2978,7 +3054,7 @@ ShellRoot {
                         verticalAlignment: TextInput.AlignVCenter
                         color: root.text
                         font.pixelSize: 14
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                         selectByMouse: true
                         clip: true
                         onAccepted: root.runSelected()
@@ -3030,7 +3106,7 @@ ShellRoot {
                         text: "загрузка списка…"
                         color: root.dim
                         font.pixelSize: 12
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                     }
 
                     delegate: Rectangle {
@@ -3085,7 +3161,7 @@ ShellRoot {
                                 text: name
                                 color: root.appTint(name, exec).fg
                                 font.pixelSize: 13
-                                font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                                font.family: root.fontPixel
                                 elide: Text.ElideRight
                             }
                         }
@@ -3110,14 +3186,14 @@ ShellRoot {
                         text: "Rocksy Shell"
                         color: root.dim
                         font.pixelSize: 10
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                     }
                     Item { Layout.fillWidth: true }
                     Text {
                         text: "SUPER — picker  •  SUPER+V — буфер обмена  •  клик мимо — закрыть"
                         color: root.dim
                         font.pixelSize: 10
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                     }
                 }
             }
@@ -3422,7 +3498,7 @@ ShellRoot {
                     anchors.horizontalCenter: parent.horizontalCenter
                     text: Qt.formatDateTime(new Date(), "HH:mm:ss")
                     color: "#ECEFF4"
-                    font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                    font.family: root.fontPixel
                     font.pixelSize: 40
                     font.weight: Font.DemiBold
                 }
@@ -3430,7 +3506,7 @@ ShellRoot {
                     anchors.horizontalCenter: parent.horizontalCenter
                     text: Qt.formatDate(new Date(), "dddd, d MMMM")
                     color: "#D8DEE9"
-                    font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                    font.family: root.fontPixel
                     font.pixelSize: 9
                     font.letterSpacing: 2
                 }
@@ -3461,7 +3537,7 @@ ShellRoot {
                         clip: true
                         echoMode: TextInput.Password
                         color: "#ECEFF4"
-                        font.family: "JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontMono
                         font.pixelSize: 15
                         verticalAlignment: TextInput.AlignVCenter
                         onAccepted: if (pamCtx.responseRequired && text.length > 0) {
@@ -3476,7 +3552,7 @@ ShellRoot {
                         visible: pwInput.text.length === 0
                         text: "password —"
                         color: "#4C566A"
-                        font.family: "JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontMono
                         font.pixelSize: 14
                         anchors.verticalCenter: parent.verticalCenter
                         anchors.left: parent.left
@@ -3490,7 +3566,7 @@ ShellRoot {
                                  : (lockSurface.pwBusyLabel.length > 0 ? lockSurface.pwBusyLabel
                                                                        : "enter — unlock · esc — clear")
                     color: lockSurface.pwFail ? "#BF616A" : "#4C566A"
-                    font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                    font.family: root.fontPixel
                     font.pixelSize: 8
                     font.letterSpacing: 1
                 }
@@ -3527,7 +3603,7 @@ ShellRoot {
                 anchors.margins: 18
                 text: "◆ " + (Quickshell.env("USER") || "user")
                 color: "#4C566A"
-                font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                font.family: root.fontPixel
                 font.pixelSize: 8
                 font.letterSpacing: 1
             }
@@ -3593,7 +3669,7 @@ ShellRoot {
                             text: "\u266a"
                             color: root.dim
                             font.pixelSize: 24
-                            font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                            font.family: root.fontPixel
                         }
                     }
                     Column {
@@ -3604,7 +3680,7 @@ ShellRoot {
                             width: parent.width
                             text: root.mprisPlayer ? (root.mprisPlayer.trackTitle || "···") : ""
                             color: root.text
-                            font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                            font.family: root.fontPixel
                             font.pixelSize: 13
                             font.weight: Font.DemiBold
                             elide: Text.ElideRight
@@ -3613,7 +3689,7 @@ ShellRoot {
                             width: parent.width
                             text: root.mprisPlayer ? (root.mprisPlayer.trackArtist || "") : ""
                             color: root.muted
-                            font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                            font.family: root.fontPixel
                             font.pixelSize: 11
                             elide: Text.ElideRight
                         }
@@ -3626,7 +3702,7 @@ ShellRoot {
                             width: parent.width
                             text: "\u25bd " + root.playerName(root.mprisPlayer)
                             color: root.muted
-                            font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                            font.family: root.fontPixel
                             font.pixelSize: 10
                             elide: Text.ElideRight
                             MouseArea {
@@ -3643,7 +3719,7 @@ ShellRoot {
                                 width: 110
                                 text: root.playerName(modelData)
                                 color: index === root.playerIdx ? root.accent : root.text
-                                font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                                font.family: root.fontPixel
                                 font.pixelSize: 10
                                 elide: Text.ElideRight
                                 MouseArea {
@@ -3665,7 +3741,7 @@ ShellRoot {
                     Text {
                         text: root.fmtTime(root.playerPos())
                         color: root.muted
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                         font.pixelSize: 10
                     }
                     Item {
@@ -3719,7 +3795,7 @@ ShellRoot {
                     Text {
                         text: root.fmtTime(root.playerLen())
                         color: root.muted
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                         font.pixelSize: 10
                     }
                 }
@@ -3731,7 +3807,7 @@ ShellRoot {
                         text: "\u25c0"
                         color: root.muted
                         font.pixelSize: 24
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                         MouseArea {
                             anchors.fill: parent
                             cursorShape: Qt.PointingHandCursor
@@ -3742,7 +3818,7 @@ ShellRoot {
                         text: (root.mprisPlayer && root.mprisPlayer.isPlaying) ? "\u25a0\u25a0" : "\u25b6"
                         color: root.accent
                         font.pixelSize: 24
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                         MouseArea {
                             anchors.fill: parent
                             cursorShape: Qt.PointingHandCursor
@@ -3753,7 +3829,7 @@ ShellRoot {
                         text: "\u25b6"
                         color: root.muted
                         font.pixelSize: 24
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                         MouseArea {
                             anchors.fill: parent
                             cursorShape: Qt.PointingHandCursor
@@ -3876,7 +3952,7 @@ ShellRoot {
                             }
                             color: root.accent
                             font.pixelSize: 13
-                            font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                            font.family: root.fontPixel
                             font.weight: Font.DemiBold
                         }
                         Text {
@@ -3886,7 +3962,7 @@ ShellRoot {
                             }
                             color: root.text
                             font.pixelSize: 40
-                            font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                            font.family: root.fontPixel
                             font.weight: Font.Bold
                         }
                         Text {
@@ -3898,7 +3974,7 @@ ShellRoot {
                             }
                             color: root.muted
                             font.pixelSize: 13
-                            font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                            font.family: root.fontPixel
                         }
                     }
                 }
@@ -3913,7 +3989,7 @@ ShellRoot {
                         text: "‹"
                         color: root.muted
                         font.pixelSize: 18
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                         font.weight: Font.Bold
                         MouseArea { anchors.fill: parent; onClicked: root.calShift(-1) }
                     }
@@ -3923,7 +3999,7 @@ ShellRoot {
                         text: root.calTitle()
                         color: root.text
                         font.pixelSize: 14
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                         font.weight: Font.DemiBold
                     }
                     Text {
@@ -3932,7 +4008,7 @@ ShellRoot {
                         text: "›"
                         color: root.muted
                         font.pixelSize: 18
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                         font.weight: Font.Bold
                         MouseArea { anchors.fill: parent; onClicked: root.calShift(1) }
                     }
@@ -3977,7 +4053,7 @@ ShellRoot {
                                     return root.isToday(modelData) ? root.bg : root.text;
                                 }
                                 font.pixelSize: 12
-                                font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                                font.family: root.fontPixel
                                 font.weight: root.isToday(modelData) ? Font.Bold : Font.Normal
                             }
                         }
@@ -4087,7 +4163,7 @@ ShellRoot {
                         text: "Поиск по истории…  (Enter — скопировать первое)"
                         color: root.dim
                         font.pixelSize: 14
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                     }
 
                     TextInput {
@@ -4098,7 +4174,7 @@ ShellRoot {
                         verticalAlignment: TextInput.AlignVCenter
                         color: root.text
                         font.pixelSize: 14
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                         selectByMouse: true
                         clip: true
                         onAccepted: {
@@ -4174,14 +4250,14 @@ ShellRoot {
                                 text: kind === "image" ? "🖼" : "ab"
                                 color: kind === "image" ? root.accent : root.dim
                                 font.pixelSize: 15
-                                font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                                font.family: root.fontPixel
                             }
                             Text {
                                 Layout.fillWidth: true
                                 text: kind === "image" ? "изображение" : preview
                                 color: root.text
                                 font.pixelSize: 12
-                                font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                                font.family: root.fontPixel
                                 elide: Text.ElideRight
                             }
                         }
@@ -4212,14 +4288,14 @@ ShellRoot {
                         text: "Rocksy буфер"
                         color: root.dim
                         font.pixelSize: 10
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                     }
                     Item { Layout.fillWidth: true }
                     Text {
                         text: "клик по тексту — скопировать  •  клик по картинке — превью"
                         color: root.dim
                         font.pixelSize: 10
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                     }
                 }
             }
@@ -4389,8 +4465,8 @@ ShellRoot {
                 Rectangle { width: 44; height: 44; color: root.pickHex.length > 0 ? root.pickHex : "transparent"; border.width: 1; border.color: root.line }
                 Column {
                     spacing: 2; anchors.verticalCenter: parent.verticalCenter
-                    Text { text: root.pickHex.length > 0 ? root.pickHex : "···"; color: root.text; font.pixelSize: 16; font.weight: Font.DemiBold; font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace" }
-                    Text { text: root.pickRgb.length > 0 ? (root.pickRgb + "   " + root.pickHsv) : "наведи на точку"; color: root.muted; font.pixelSize: 11; font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace" }
+                    Text { text: root.pickHex.length > 0 ? root.pickHex : "···"; color: root.text; font.pixelSize: 16; font.weight: Font.DemiBold; font.family: root.fontPixel }
+                    Text { text: root.pickRgb.length > 0 ? (root.pickRgb + "   " + root.pickHsv) : "наведи на точку"; color: root.muted; font.pixelSize: 11; font.family: root.fontPixel }
                 }
             }
         }
@@ -4779,7 +4855,7 @@ ShellRoot {
                     anchors.centerIn: parent
                     text: root.aiBusy ? "■" : "···"
                     color: root.aiBusy ? root.bg : root.muted
-                    font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                    font.family: root.fontPixel
                     font.pixelSize: 12
                 }
                 MouseArea {
@@ -4802,13 +4878,13 @@ ShellRoot {
                     Text {
                         text: "Rocksy AI"
                         color: root.text
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                         font.pixelSize: 14
                     }
                     Text {
                         text: "model: " + root.aiModelName()
                         color: root.accent
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                         font.pixelSize: 11
                         anchors.verticalCenter: parent.verticalCenter
                         MouseArea {
@@ -4829,7 +4905,7 @@ ShellRoot {
                         verticalAlignment: Text.AlignVCenter
                         text: (flag === root.aiModelFlag ? "> " : "    ") + name
                         color: flag === root.aiModelFlag ? root.accent : root.text
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                         font.pixelSize: 12
                         MouseArea {
                             anchors.fill: parent
@@ -4855,7 +4931,7 @@ ShellRoot {
                         verticalAlignment: TextInput.AlignVCenter
                         text: "Очистить чат"
                         color: root.text
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                         font.pixelSize: 12
                     }
                     MouseArea {
@@ -4873,6 +4949,7 @@ ShellRoot {
                     spacing: 10
                     model: root.aiMessages
                     onCountChanged: positionViewAtEnd()
+                    onContentHeightChanged: if (root.aiBusy) positionViewAtEnd()
                     delegate: Column {
                         required property string role
                         required property string msg
@@ -4892,7 +4969,7 @@ ShellRoot {
                                 width: parent.width - 16
                                 text: "> " + msg
                                 color: root.accent
-                                font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                                font.family: root.fontPixel
                                 font.pixelSize: 12
                                 wrapMode: Text.Wrap
                             }
@@ -4932,7 +5009,7 @@ ShellRoot {
                                         y: 6
                                         text: "▸ рассуждение"
                                         color: root.accent
-                                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                                        font.family: root.fontPixel
                                         font.pixelSize: 8
                                     }
                                     Text {
@@ -4942,7 +5019,7 @@ ShellRoot {
                                         width: parent.width - 16
                                         text: modelData.d
                                         color: "#93A1B5"
-                                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                                        font.family: root.fontPixel
                                         font.pixelSize: 10
                                         font.italic: true
                                         wrapMode: Text.Wrap
@@ -4955,7 +5032,7 @@ ShellRoot {
                                     width: parent.width
                                     text: "⚙ " + modelData.d
                                     color: root.accent
-                                    font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                                    font.family: root.fontPixel
                                     font.pixelSize: 10
                                     wrapMode: Text.Wrap
                                 }
@@ -4965,7 +5042,7 @@ ShellRoot {
                                     width: parent.width
                                     text: modelData.d
                                     color: root.text
-                                    font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                                    font.family: root.fontPixel
                                     font.pixelSize: 12
                                     wrapMode: Text.Wrap
                                     textFormat: Text.MarkdownText
@@ -5002,7 +5079,7 @@ ShellRoot {
                             anchors.rightMargin: 12
                             verticalAlignment: TextInput.AlignVCenter
                             color: root.text
-                            font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                            font.family: root.fontPixel
                             font.pixelSize: 13
                             selectByMouse: true
                             clip: true
@@ -5052,7 +5129,7 @@ ShellRoot {
                             anchors.centerIn: parent
                             text: root.aiBusy ? "■" : "Ask"
                             color: root.bg
-                            font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                            font.family: root.fontPixel
                             font.pixelSize: 13
                         }
                         MouseArea {
@@ -5074,37 +5151,107 @@ ShellRoot {
 
 
     // ═══════════════════════════ EMOJI ═════════════════════════════════
-    // Минимальный эмодзи-пикер: поиск + сетка, клик/Enter — в буфер обмена.
-    // Копирование, а не автоввод: wtype в чужое окно ненадёжен, а Ctrl+V
-    // после клика предсказуем. Esc и клик мимо — закрыть.
-    property var emojiData: [
-        ["😀", "grin smile happy"], ["😁", "grin teeth happy"], ["😂", "joy laugh tear"],
-        ["🤣", "rofl laugh"], ["😉", "wink"], ["😊", "smile blush"], ["😍", "heart eyes love"],
-        ["😘", "kiss love"], ["😎", "cool sunglasses"], ["🤔", "think hmm"],
-        ["😐", "neutral"], ["🙄", "roll eyes"], ["😴", "sleep"], ["🤯", "mind blown"],
-        ["🥳", "party"], ["😭", "cry sob"], ["😡", "angry rage"], ["🤡", "clown"],
-        ["💀", "skull dead"], ["👍", "thumbs up yes like"], ["👎", "thumbs down no"],
-        ["👏", "clap"], ["🙏", "pray please"], ["💪", "muscle strong"], ["✌", "victory peace"],
-        ["👋", "wave hi hello"], ["🤝", "handshake"], ["❤", "heart red love"],
-        ["💔", "broken heart"], ["🔥", "fire lit"], ["✨", "sparkles"], ["🎉", "tada party"],
-        ["💯", "hundred"], ["✅", "check yes"], ["❌", "cross no"], ["❓", "question"],
-        ["❗", "exclaim"], ["💡", "idea bulb"], ["🚀", "rocket"], ["🐱", "cat"],
-        ["🐶", "dog"], ["🍕", "pizza"], ["☕", "coffee"], ["🍺", "beer"],
-        ["🎮", "game"], ["💻", "laptop computer"], ["📷", "camera photo"], ["🎧", "headphones music"]
+    // Полный набор Unicode (emoji-data.js: строки [эмодзи, поиск RU+EN,
+    // группа, вариант тона]). Категории + недавние + тон кожи + поиск по
+    // нескольким словам. Enter/клик: эмодзи в буфер обмена и попытка
+    // вставить wtype в фокус после закрытия панели; если не вставилось —
+    // Ctrl+V (эмодзи уже в буфере). Esc и клик мимо — закрыть.
+    property string emojiTone: ""
+    property int emojiCat: 0
+    property var emojiRecents: []
+    property string emojiPasteText: ""
+    property var emojiCats: [
+        { icon: "🕘", name: "Недавние" },
+        { icon: "😀", name: "Смайлы" },
+        { icon: "🧑", name: "Люди" },
+        { icon: "🐱", name: "Животные" },
+        { icon: "🍕", name: "Еда" },
+        { icon: "🚗", name: "Пути" },
+        { icon: "⚽", name: "Активности" },
+        { icon: "💡", name: "Объекты" },
+        { icon: "♥", name: "Символы" },
+        { icon: "🏳", name: "Флаги" },
+        { icon: "✦", name: "Все" }
     ]
 
+    function emojiToneApply(e) {
+        var base = e.replace(/[\u{1F3FB}-\u{1F3FF}]/gu, "");
+        if (root.emojiTone === "") return base;
+        var cps = Array.from(base);
+        if (cps.length === 0) return base;
+        var cand = cps[0] + root.emojiTone + cps.slice(1).join("");
+        return EmojiData.SET[cand] ? cand : base;
+    }
     function emojiFiltered() {
         var q = root.emojiFilter.trim().toLowerCase();
-        if (q.length === 0) return root.emojiData;
-        var out = [], i;
-        for (i = 0; i < root.emojiData.length; i++)
-            if (root.emojiData[i][1].indexOf(q) >= 0) out.push(root.emojiData[i]);
+        var tokens = q.length > 0 ? q.split(/\s+/) : [];
+        var out = [], seen = {}, i, j, row, t;
+        function push(e) {
+            var v = root.emojiToneApply(e);
+            if (!seen[v]) { seen[v] = 1; out.push(v); }
+        }
+        if (tokens.length === 0 && root.emojiCat === 0) {
+            for (i = 0; i < root.emojiRecents.length; i++) push(root.emojiRecents[i]);
+            return out;
+        }
+        var rows = EmojiData.ROWS;
+        for (i = 0; i < rows.length; i++) {
+            row = rows[i];
+            if (tokens.length === 0) {
+                if (root.emojiTone === "" && row[3] === 1) continue;
+                if (root.emojiCat === 0) continue;
+                if (root.emojiCat !== 10 && row[2] !== root.emojiCat - 1) continue;
+            } else {
+                var ok = true;
+                for (j = 0; j < tokens.length; j++)
+                    if (row[1].indexOf(tokens[j]) < 0) { ok = false; break; }
+                if (!ok) continue;
+            }
+            push(row[0]);
+            if (out.length >= 800) break;
+        }
         return out;
     }
-
-    function emojiCopy(e) {
-        roksiSh("printf '%s' '" + e + "' | wl-copy");
+    function emojiStep(dir) {
+        var cols = Math.max(1, Math.floor(emojiGrid.width / emojiGrid.cellWidth));
+        var d = dir === "down" ? cols : dir === "up" ? -cols : dir === "right" ? 1 : -1;
+        var idx = Math.max(0, Math.min(emojiGrid.count - 1, emojiGrid.currentIndex + d));
+        emojiGrid.currentIndex = idx;
+        emojiGrid.positionViewAtIndex(idx, GridView.Contain);
+    }
+    function emojiSaveRecents() {
+        var lines = root.emojiRecents.join("\\n") + "\\n";
+        root.roksiSh("mkdir -p \"$HOME/.cache/roksi\" && printf '%b' '" + lines + "' > \"$HOME/.cache/roksi/emoji-recents\"");
+    }
+    function emojiPick(e) {
+        var final = root.emojiToneApply(e);
+        var rec = [final], i;
+        for (i = 0; i < root.emojiRecents.length; i++)
+            if (root.emojiRecents[i] !== final) rec.push(root.emojiRecents[i]);
+        root.emojiRecents = rec.slice(0, 48);
+        root.emojiSaveRecents();
+        root.roksiSh("printf '%s' '" + final + "' | wl-copy");
+        root.emojiPasteText = final;
         root.emojiOpen = false;
+        emojiPasteTimer.restart();
+    }
+    Timer {
+        id: emojiPasteTimer
+        interval: 250
+        repeat: false
+        onTriggered: root.roksiSh("wtype -- '" + root.emojiPasteText + "'")
+    }
+    Process {
+        id: emojiRecLoad
+        command: ["bash", "-lc", "cat \"$HOME/.cache/roksi/emoji-recents\" 2>/dev/null || true"]
+        running: true
+        stdout: StdioCollector { id: emojiRecOut; waitForEnd: true }
+        onExited: {
+            var t = emojiRecOut.text || "", a = [], lines = t.split("\n"), i;
+            for (i = 0; i < lines.length; i++)
+                if (lines[i].trim().length > 0) a.push(lines[i].trim());
+            root.emojiRecents = a.slice(0, 48);
+        }
     }
 
     PanelWindow {
@@ -5117,6 +5264,8 @@ ShellRoot {
             if (visible) {
                 root.emojiFilter = "";
                 emojiSearch.text = "";
+                emojiGrid.currentIndex = 0;
+                if (root.emojiCat === 0 && root.emojiRecents.length === 0) root.emojiCat = 1;
                 emojiSearch.forceActiveFocus();
             }
         }
@@ -5126,8 +5275,8 @@ ShellRoot {
         }
 
         Rectangle {
-            width: 460
-            height: 420
+            width: 600
+            height: 540
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.top: parent.top
             anchors.topMargin: 44
@@ -5156,10 +5305,10 @@ ShellRoot {
                         anchors.leftMargin: 12
                         anchors.verticalCenter: parent.verticalCenter
                         visible: emojiSearch.text.length === 0
-                        text: "Найти эмодзи…  (Enter — первое)"
+                        text: "Найти эмодзи…  (RU/EN, Enter — выбранное)"
                         color: root.dim
                         font.pixelSize: 14
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                     }
 
                     TextInput {
@@ -5170,15 +5319,21 @@ ShellRoot {
                         verticalAlignment: TextInput.AlignVCenter
                         color: root.text
                         font.pixelSize: 14
-                        font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                        font.family: root.fontPixel
                         selectByMouse: true
                         clip: true
                         onAccepted: {
-                            var m = root.emojiFiltered();
-                            if (m.length > 0) root.emojiCopy(m[0][0]);
+                            if (emojiGrid.count > 0) {
+                                var idx = Math.max(0, emojiGrid.currentIndex);
+                                root.emojiPick(emojiGrid.model[idx]);
+                            }
                         }
-                        onTextChanged: root.emojiFilter = text
+                        onTextChanged: { root.emojiFilter = text; emojiGrid.currentIndex = 0; }
                         Keys.onEscapePressed: root.emojiOpen = false
+                        Keys.onDownPressed: { root.emojiStep("down"); }
+                        Keys.onUpPressed: { root.emojiStep("up"); }
+                        Keys.onRightPressed: { root.emojiStep("right"); }
+                        Keys.onLeftPressed: { root.emojiStep("left"); }
                     }
 
                     MouseArea {
@@ -5188,38 +5343,122 @@ ShellRoot {
                     }
                 }
 
+                Row {
+                    width: parent.width - 28
+                    height: 34
+                    spacing: 2
+                    Repeater {
+                        model: root.emojiCats
+                        delegate: Rectangle {
+                            required property var modelData
+                            required property int index
+                            width: parent.width / root.emojiCats.length
+                            height: 34
+                            color: "transparent"
+                            Text {
+                                anchors.centerIn: parent
+                                text: modelData.icon
+                                color: root.emojiCat === index ? root.accent : root.muted
+                                font.pixelSize: 17
+                                font.family: root.fontPixel
+                            }
+                            Rectangle {
+                                anchors.bottom: parent.bottom
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                width: parent.width - 10
+                                height: 2
+                                visible: root.emojiCat === index
+                                color: root.accent
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: { root.emojiCat = index; emojiGrid.currentIndex = 0; }
+                            }
+                        }
+                    }
+                }
+
+                Row {
+                    width: parent.width - 28
+                    height: 30
+                    spacing: 6
+                    Text {
+                        text: "тон кожи:"
+                        color: root.dim
+                        font.pixelSize: 11
+                        font.family: root.fontPixel
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+                    Repeater {
+                        model: ["", "🏻", "🏼", "🏽", "🏾", "🏿"]
+                        delegate: Rectangle {
+                            required property string modelData
+                            width: 34
+                            height: 30
+                            radius: 0
+                            color: root.emojiTone === modelData ? root.surfaceHi : "transparent"
+                            border.width: 1
+                            border.color: root.emojiTone === modelData ? root.accent : root.line
+                            Text {
+                                anchors.centerIn: parent
+                                text: modelData === "" ? "∅" : modelData
+                                font.pixelSize: 16
+                                font.family: root.fontPixel
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: { root.emojiTone = modelData; emojiGrid.currentIndex = 0; }
+                            }
+                        }
+                    }
+                }
+
                 GridView {
                     id: emojiGrid
                     width: parent.width - 28
-                    height: parent.height - 130
+                    height: parent.height - 172
                     clip: true
                     cellWidth: 52
                     cellHeight: 52
+                    currentIndex: 0
                     model: root.emojiFiltered()
                     delegate: Item {
-                        required property var modelData
+                        required property string modelData
+                        required property int index
                         width: 52
                         height: 52
+                        Rectangle {
+                            anchors.fill: parent
+                            anchors.margins: 2
+                            color: GridView.isCurrentItem ? root.surfaceHi : "transparent"
+                            border.width: 1
+                            border.color: GridView.isCurrentItem ? root.accent : "transparent"
+                        }
                         Text {
                             anchors.centerIn: parent
-                            text: modelData[0]
+                            text: modelData
                             font.pixelSize: 26
-                            font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                            font.family: root.fontPixel
                         }
                         MouseArea {
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: root.emojiCopy(modelData[0])
+                            onClicked: root.emojiPick(modelData)
+                            onEntered: emojiGrid.currentIndex = index
                         }
                     }
                 }
 
                 Text {
-                    text: "клик — скопировать  •  Esc — закрыть"
+                    text: emojiGrid.count === 0 ? "ничего не нашлось" : "клик/Enter — вставить  •  стрелки — навигация  •  Esc — закрыть"
                     color: root.dim
                     font.pixelSize: 10
-                    font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                    font.family: root.fontPixel
                 }
             }
         }
@@ -5299,7 +5538,7 @@ ShellRoot {
                 text: root.statusMsg
                 color: root.text
                 font.pixelSize: 12
-                font.family: "Press Start 2P, JetBrainsMono Nerd Font, monospace"
+                font.family: root.fontPixel
             }
         }
 
