@@ -20,7 +20,7 @@
 //    driftshell-line  — "cpu mem net vol mute rec ..." раз в секунду
 //    driftshell-state — JSON окон/камеры/раскладки (wm-msg subscribe)
 //    driftshell-apps  — список .desktop для лаунчера (SUPER+D)
-//    tail signals.log — команды от биндов композитора (driftshell-signal)
+//    IPC `roksi sig <word>` — команды от биндов композитора (driftshell-signal)
 // ─────────────────────────────────────────────────────────────────────────
 
 import QtQuick
@@ -297,9 +297,10 @@ ShellRoot {
         }
         root.powerPending = "";
         root.dashOpen = false;
-        if (action === "lock")
-            powerProc.command = ["bash", "-lc",
-                "echo lock >> \"$HOME/.cache/roksi/signals.log\""];
+        if (action === "lock") {
+            root.handleSignalLine("lock");
+            return;
+        }
         else if (action === "suspend")
             powerProc.command = ["bash", "-lc", "systemctl suspend"];
         else if (action === "reboot")
@@ -681,14 +682,14 @@ ShellRoot {
         root.wsCounts = counts;
     }
 
-    // Хвост файла сигналов от driftwm (Super-тап и др.): каждая строка —
-    // один тоггл панели. tail -F переживает пересоздание файла.
-    Process {
-        id: sigTail
-        command: ["bash", "-lc", "mkdir -p \"$HOME/.cache/roksi\" && : > \"$HOME/.cache/roksi/signals.log\" && exec tail -n +1 -F \"$HOME/.cache/roksi/signals.log\" 2>/dev/null"]
-        running: true
-        stdout: SplitParser {
-            onRead: function(line) { root.handleSignalLine(line); }
+    // Сигналы от биндов композитора — IPC: `quickshell ipc call roksi sig <word>`
+    // (см. driftshell-signal). Раньше был хвост signals.log: тогглы по факту
+    // записи в файл (гонки при спаме, чужие записи, tail-процесс). IPC — вызов
+    // в живой шелл с подтверждением доставки.
+    IpcHandler {
+        target: "roksi"
+        function sig(word: string, arg: string): void {
+            root.handleSignalLine(arg ? word + " " + arg : word);
         }
     }
 

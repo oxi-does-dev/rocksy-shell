@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Сигнал шеллу Rocksy от driftwm: каждая строка — один тоггл.
+# Сигнал шеллу Rocksy от биндов композитора: один вызов — один тоггл.
 #   driftshell-signal launcher   — открыть/закрыть picker приложений
 #   driftshell-signal clipboard  — открыть/закрыть историю буфера
 #   driftshell-signal ai         — открыть/закрыть AI-панель
@@ -12,18 +12,25 @@
 #   driftshell-signal drawclear  — стереть холст
 #   driftshell-signal drawcolor  — следующий цвет пера
 #   driftshell-signal wallpaper  — следующая обоина
+#   driftshell-signal voice ТЕКСТ — голосовой вопрос в AI (второй аргумент)
 #
-# Почему файлом, а не IPC: у quickshell 0.3 нет ни сокета, ни DBus-методов,
-# а QtQuick Shortcut работает только в фокусе (т.е. никогда для бара).
-# Поэтому driftwm-бинды пишут сюда, а шелл читает хвостом:
-#   tail -n +1 -F <файл>  ->  SplitParser  ->  сразу вызов по строке.
-# Append маленькой строкой атомарен, writer никогда не блокируется
-# (это обычный файл, а не fifo). Дубли подряд — это два тоггла (вернулись
-# обратно), так и задумано.
+# Транспорт — Quickshell IPC (`ipc call roksi sig <word> <arg>`): вызов в
+# живой шелл с кодом возврата. Раньше писалось в signals.log, а шелл читал
+# хвостом: тоггл по факту записи (спам = паритет), без подтверждения,
+# гонки на рестарте. Файл остался только фолбэком, если IPC недоступен.
 
 set -uo pipefail
 
+[ $# -ge 1 ] || { echo "usage: driftshell-signal <слово> [аргумент]" >&2; exit 1; }
+
+QS="${QUICKSHELL_BIN:-$HOME/src/quickshell-build/build/src/quickshell}"
+[ -x "$QS" ] || QS="$(command -v quickshell 2>/dev/null || true)"
+if [ -n "$QS" ] && "$QS" ipc -c roksi call roksi sig "$1" "${2:-}" >/dev/null 2>&1; then
+    exit 0
+fi
+
+# Фолбэк: файл (никто не читает после удаления tail-процесса — страховка
+# на случай ручного включения хвоста в конфиге).
 DIR="$HOME/.cache/roksi"
 mkdir -p "$DIR"
-[ $# -ge 1 ] || { echo "usage: driftshell-signal <слово> (список — в шапке файла)" >&2; exit 1; }
 printf '%s %s\n' "$1" "$(date +%s%N)" >> "$DIR/signals.log"
