@@ -532,6 +532,11 @@ ShellRoot {
         else if (word === "calendar") root.toggleCalendar();
         else if (word === "clipboard") root.clipboardOpen = !root.clipboardOpen;
         else if (word === "emoji") root.emojiOpen = !root.emojiOpen;
+        else if (word === "notif") root.notifPanelOpen = !root.notifPanelOpen;
+        else if (word === "dnd") {
+            root.notifDnd = !root.notifDnd;
+            root.toast(root.notifDnd ? "уведомления выключены" : "уведомления включены");
+        }
         else if (word === "settings") root.settingsOpen = !root.settingsOpen;
         else if (word === "ai") root.aiOpen = !root.aiOpen;
         else if (word === "dash") root.toggleDash();
@@ -3217,6 +3222,10 @@ ShellRoot {
     // справа сверху, слайд-ин/аут, критичные живут до клика. Ввод проходит
     // только в зоне тостов (window.mask по Item), остальное — сквозь.
     // Рис: радиус 0, Nord, Press Start 2P для имён, JetBrainsMono для тела.
+    property var notifHist: []
+    property bool notifDnd: false
+    property bool notifPanelOpen: false
+
     NotificationServer {
         id: notifServer
         keepOnReload: true
@@ -3243,6 +3252,16 @@ ShellRoot {
             timeout: (notif.expireTimeout > 0 && notif.expireTimeout <= 20000)
                         ? notif.expireTimeout : (urg >= 2 ? 0 : 5200)
         };
+        // История: копия без живого объекта уведомления (действия после
+        // expire всё равно мертвы), свежие — сверху, потолок 100.
+        root.notifHist = [{ app: entry.app, sum: entry.sum, body: entry.body,
+                            urg: urg, glyph: entry.glyph, ts: Date.now() }]
+                         .concat(root.notifHist).slice(0, 100);
+        // DND: в историю пишем, тост не показываем (крит — всегда).
+        if (root.notifDnd && urg < 2) {
+            notif.expire();
+            return;
+        }
         // Переполнение: выбрасываем самую старую некритичную.
         if (notifModel.count >= 5 && urg < 2) {
             var oldest = notifModel.get(0);
@@ -3270,6 +3289,10 @@ ShellRoot {
 
     // Тост без внешнего клиента (внутренние события: таймер и пр.).
     function notifManual(appName, summary, body, timeout) {
+        root.notifHist = [{ app: appName, sum: summary, body: body,
+                            urg: 1, glyph: "◷", ts: Date.now() }]
+                         .concat(root.notifHist).slice(0, 100);
+        if (root.notifDnd) return;
         notifModel.append({ obj: null, app: appName, sum: summary, body: body,
                             urg: 1, glyph: "◷", timeout: timeout });
     }
@@ -3461,6 +3484,159 @@ ShellRoot {
                         }
                         root.notifClose(toastItem.myIndex, "expire");
                     }
+                }
+            }
+        }
+    }
+
+    // История уведомлений (сигнал notif) + DND-тоггл в шапке. Esc/клик мимо — закрыть.
+    PanelWindow {
+        anchors { top: true; right: true }
+        margins { top: 42; right: 10 }
+        implicitWidth: 430
+        implicitHeight: 520
+        color: root.surface
+        exclusionMode: ExclusionMode.Ignore
+        WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive
+        visible: root.notifPanelOpen
+
+        Shortcut {
+            sequences: ["Esc"]
+            onActivated: root.notifPanelOpen = false
+        }
+
+        Rectangle {
+            anchors.fill: parent
+            color: root.surface
+            border.width: 1
+            border.color: root.line
+
+            MouseArea { anchors.fill: parent }
+
+            Column {
+                anchors.fill: parent
+                anchors.margins: 14
+                spacing: 10
+
+                Row {
+                    width: parent.width
+                    spacing: 10
+                    Text {
+                        text: "уведомления"
+                        color: root.text
+                        font.pixelSize: 13
+                        font.family: root.fontPixel
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+                    Text {
+                        text: root.notifHist.length > 0 ? "(" + root.notifHist.length + ")" : ""
+                        color: root.dim
+                        font.pixelSize: 11
+                        font.family: root.fontPixel
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+                    Item { width: parent.width - 260 }
+                    Text {
+                        text: root.notifDnd ? "DND вкл" : "DND выкл"
+                        color: root.notifDnd ? root.accent : root.dim
+                        font.pixelSize: 11
+                        font.family: root.fontPixel
+                        anchors.verticalCenter: parent.verticalCenter
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.handleSignalLine("dnd")
+                        }
+                    }
+                    Text {
+                        text: "очистить"
+                        color: root.dim
+                        font.pixelSize: 11
+                        font.family: root.fontPixel
+                        anchors.verticalCenter: parent.verticalCenter
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.notifHist = []
+                        }
+                    }
+                }
+
+                ListView {
+                    width: parent.width
+                    height: parent.height - 44
+                    clip: true
+                    spacing: 8
+                    model: root.notifHist
+                    delegate: Rectangle {
+                        required property var modelData
+                        width: parent.width
+                        height: histCol.implicitHeight + 16
+                        color: root.bg
+                        border.width: 1
+                        border.color: modelData.urg >= 2 ? "#BF616A" : root.line
+                        Column {
+                            id: histCol
+                            x: 10
+                            y: 8
+                            width: parent.width - 20
+                            spacing: 3
+                            Row {
+                                spacing: 7
+                                Text {
+                                    text: modelData.glyph && modelData.glyph.length > 0 ? modelData.glyph : "◆"
+                                    color: root.accent
+                                    font.pixelSize: 11
+                                    font.family: root.fontPixel
+                                }
+                                Text {
+                                    text: modelData.app && modelData.app.length > 0 ? modelData.app : "notify-send"
+                                    color: root.dim
+                                    font.pixelSize: 9
+                                    font.family: root.fontPixel
+                                    elide: Text.ElideRight
+                                    width: 200
+                                }
+                                Text {
+                                    text: modelData.ts ? Qt.formatDateTime(new Date(modelData.ts), "hh:mm") : ""
+                                    color: root.dim
+                                    font.pixelSize: 9
+                                    font.family: root.fontPixel
+                                }
+                            }
+                            Text {
+                                width: parent.width
+                                visible: modelData.sum && modelData.sum.length > 0
+                                text: modelData.sum || ""
+                                color: root.text
+                                font.pixelSize: 12
+                                font.family: root.fontPixel
+                                wrapMode: Text.Wrap
+                                maximumLineCount: 2
+                                elide: Text.ElideRight
+                            }
+                            Text {
+                                width: parent.width
+                                visible: modelData.body && modelData.body.length > 0
+                                text: modelData.body
+                                color: root.text
+                                opacity: 0.85
+                                font.pixelSize: 11
+                                font.family: root.fontMono
+                                wrapMode: Text.Wrap
+                                maximumLineCount: 3
+                                elide: Text.ElideRight
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    visible: root.notifHist.length === 0
+                    text: "пусто — уведомления появятся здесь"
+                    color: root.dim
+                    font.pixelSize: 11
+                    font.family: root.fontPixel
                 }
             }
         }
@@ -5905,23 +6081,33 @@ ShellRoot {
     // поэтому единственный рабочий способ — пересоздавать процесс с новой
     // командой. setsid -f отвязывает её от шелла: иначе закрытие quickshell
     // убьёт и приложение, которое он запустил.
-    // Очередь запусков: клик по приложению делает ДВА вызова подряд
+    // Пул запусков: клик по приложению делает ДВА вызова подряд
     // (markRecent "запомнить" + собственно запуск), а один Process стартует
     // только первое: второе застаёт running=true и молча глотается.
     // Именно поэтому "запомнить" работало (файл recent обновлялся), а само
-    // приложение — никогда. Качаем по одному, следующий — по onExited.
+    // приложение — никогда. Раньше это лечила очередь на один процесс
+    // (head-of-line blocking: долгая команда держала все остальные), теперь
+    // пул до 4 параллельных Process — очередь только когда все заняты.
     property var runQueue: []
+    property var runnerPool: []
     function roksiSh(cmd) {
         runQueue.push(cmd);
         runPump();
         return true;
     }
+    function runnerIdle() {
+        for (var i = 0; i < root.runnerPool.length; i++)
+            if (!root.runnerPool[i].running) return root.runnerPool[i];
+        return null;
+    }
     function runPump() {
-        if (roksiRunner.running) return;
-        if (runQueue.length === 0) return;
-        var cmd = runQueue.shift();
-        roksiRunner.command = ["bash", "-lc", "setsid -f bash -lc \"" + cmd.replace(/"/g, '\\"') + "\" >/dev/null 2>&1"];
-        roksiRunner.running = true;
+        while (root.runQueue.length > 0) {
+            var r = root.runnerIdle();
+            if (!r) return;
+            var cmd = runQueue.shift();
+            r.command = ["bash", "-lc", "setsid -f bash -lc \"" + cmd.replace(/"/g, '\\"') + "\" >/dev/null 2>&1"];
+            r.running = true;
+        }
     }
 
     // Громкость — оптимистично: сначала предсказываем новое значение и
@@ -5995,7 +6181,7 @@ ShellRoot {
         function onMutedChanged() { root.syncVolume(); }
     }
     onPwSinkAudioChanged: root.syncVolume()
-    Component.onCompleted: root.refreshSinks()
+    Component.onCompleted: { root.refreshSinks(); root.runnerPool = [runner0, runner1, runner2, runner3]; }
 
     function toggleVolume() { root.volumeOpen = !root.volumeOpen; }
 
@@ -6040,11 +6226,13 @@ ShellRoot {
         else roksiSh("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle");
     }
 
-    Process {
-        id: roksiRunner
-        running: false
-        onExited: { running = false; root.runPump(); }
-    }
+    // Пул запусков: 4 статичных Process, runPump() берёт свободный.
+    // (Один Process на команду больше не нужен — очередь на нём
+    // блокировала все запуски, пока долгий вызов не завершится.)
+    Process { id: runner0; running: false; onExited: { running = false; root.runPump(); } }
+    Process { id: runner1; running: false; onExited: { running = false; root.runPump(); } }
+    Process { id: runner2; running: false; onExited: { running = false; root.runPump(); } }
+    Process { id: runner3; running: false; onExited: { running = false; root.runPump(); } }
 
 
     // ── модель лаунчера ────────────────────────────────────────────────────
