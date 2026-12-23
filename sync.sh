@@ -12,6 +12,9 @@ case "${1:-}" in
 esac
 
 cp "$HOME/.config/quickshell/roksi/shell.qml" shell/
+# WorkspaceStrip.qml — компонент полосы воркспейсов, без него shell.qml
+# из репозитория не собирается (раньше жил только в живом конфиге).
+cp "$HOME/.config/quickshell/roksi/WorkspaceStrip.qml" shell/
 cp "$HOME/.config/quickshell/roksi/emoji-data.js" shell/
 cp "$HOME/.config/quickshell/roksi/README.md" shell/README.md
 cp "$HOME/bin/rocksy" bin/rocksy

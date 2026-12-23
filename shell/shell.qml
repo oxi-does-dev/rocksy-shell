@@ -143,6 +143,13 @@ ShellRoot {
     property real strokeZoom: 1
     property real strokeWinX: 0
     property real strokeWinY: 0
+    // Якорь прямой линии (Shift): точка и её индекс в curPts. Shift,
+    // нажатый посреди штриха, переставляет якорь на последнюю точку —
+    // прямая идёт от неё, уже нарисованное не перестраивается.
+    property real strokeAnchorX: 0
+    property real strokeAnchorY: 0
+    property int strokeAnchorIdx: 0
+    property bool strokeShift: false
     // Диагностика рисовалки: пишем в shell.log только события вокруг штриха.
     property bool drawMismatch: false
     property string drawDbgLast: ""
@@ -157,11 +164,14 @@ ShellRoot {
     // Рисовалка: режим-тоггл (Super+G), штрихи привязаны к окнам.
     property bool drawing: false
     property bool erasing: false
+    // Правая кнопка зажата: ластик без тоггла — кольцо видно, пока зажата.
+    property bool rightHeld: false
     property bool strokeActive: false
     property int curWin: -1          // id окна текущего штриха (-1 — пустой холст)
+    property int curWs: 0            // воркспейс текущего штриха (0 — нет модели, driftwm)
     property int penColor: 0
     property var penColors: ["#5E81AC", "#88C0D0", "#81A1C1", "#EBCB8B", "#A3BE8C", "#BF616A", "#ECEFF4"]
-    property var strokes: []         // [{color, w, win, pts}] — pts в координатах окна/холста
+    property var strokes: []         // [{color, w, win, ws, wx, wy, pts}] — pts в координатах окна/холста
     property var curPts: []
     function penHex() { return penColors[penColor % penColors.length]; }
     property bool clipboardOpen: false
@@ -556,6 +566,7 @@ ShellRoot {
             // Super+G: включить/выключить режим рисования.
             root.drawing = !root.drawing;
             root.erasing = false;
+            root.rightHeld = false;
             root.curPts = [];
             root.curWin = -1;
             root.strokeActive = false;
@@ -589,7 +600,12 @@ ShellRoot {
         // driftwm этих полей нет — остаются нули и старое поведение.
         if (parts.length >= 5) {
             var wcur = parseInt(parts[4]);
-            if (isFinite(wcur)) root.wsCurrent = wcur;
+            if (isFinite(wcur) && wcur !== root.wsCurrent) {
+                root.wsCurrent = wcur;
+                // Штрихи привязаны к воркспейсам — переключение обязано
+                // перерисовать слой, даже если окна не изменились.
+                drawCanvas.requestPaint();
+            }
         }
         if (parts.length >= 6) {
             var wcnt = parseInt(parts[5]);
@@ -663,6 +679,18 @@ ShellRoot {
                 }
                 root.winSig = wsig;
                 root.windows = list;
+                // Последняя известная позиция каждого привязанного окна —
+                // запасной якорь: закрытое окно оставит штрих на месте
+                // в его воркспейсе, а не сделает невидимым навсегда.
+                for (var si = 0; si < root.strokes.length; si++) {
+                    var ss = root.strokes[si];
+                    if (ss.win < 0) continue;
+                    for (var sj = 0; sj < list.length; sj++)
+                        if (list[sj].id === ss.win) {
+                            ss.wx = list[sj].x; ss.wy = list[sj].y;
+                            break;
+                        }
+                }
                 drawCanvas.requestPaint();
             }
         }
@@ -4690,15 +4718,34 @@ ShellRoot {
     // Коммит текущего штриха: кнопку отпустили — штрих остался.
     function drawCommit() {
         if (root.curPts.length > 0 && !root.erasing) {
+            // Тап без протяжки — ТОЧКА, а не коротенькая тонкая линия:
+            // штрих, не ушедший дальше ~6 экранных пикселей от первой
+            // точки, схлопывается в неё (рисуется кружком, см. onPaint).
+            var cpts = root.curPts;
+            if (cpts.length > 1) {
+                var zc = root.strokeZoom || 1, small = true;
+                for (var ci = 1; ci < cpts.length; ci++) {
+                    var cdx = (cpts[ci][0] - cpts[0][0]) * zc;
+                    var cdy = (cpts[ci][1] - cpts[0][1]) * zc;
+                    if (cdx * cdx + cdy * cdy > 36) { small = false; break; }
+                }
+                if (small) cpts = [cpts[0]];
+            }
             var all = root.strokes.slice();
+            // Привязка: окно > воркспейс > место. wx/wy — центр окна на
+            // момент коммита (дальше обновляется в handleStateLine):
+            // если окно закроют, штрих останется здесь же на воркспейсе.
             all.push({ color: root.penHex(), w: 4, win: root.curWin,
-                       pts: root.curPts });
+                       ws: root.curWs, wx: root.strokeWinX, wy: root.strokeWinY,
+                       pts: cpts });
             root.strokes = all;
-            root.drawDbg("commit win=" + root.curWin + " pts=" + root.curPts.length);
+            root.drawDbg("commit win=" + root.curWin + " ws=" + root.curWs
+                         + " pts=" + cpts.length);
         }
         root.curPts = [];
         root.curWin = -1;
         root.strokeActive = false;
+        root.strokeShift = false;
         root.drawMismatch = false;
         drawCanvas.requestPaint();
     }
@@ -4714,6 +4761,10 @@ ShellRoot {
     // Ластик стирает штрих ЦЕЛИКОМ (а не выгрызает точки — так было криво),
     // дистанция — до отрезка между соседними точками, а не до точек:
     // быстрые движения больше не проскакивают мимо.
+    // Тап без протяжки — точка-кружок; Shift в движении — прямая от якоря.
+    // Привязка штриха: окно (едет за ним, воркспейс — его текущий) >
+    // воркспейс, где нарисован > место на ленте (driftwm: координаты
+    // холста без модели воркспейсов — виден везде, решает камера).
     function distSeg(px, py, ax, ay, bx, by) {
         var dx = bx - ax, dy = by - ay;
         var l2 = dx * dx + dy * dy;
@@ -4746,7 +4797,19 @@ ShellRoot {
         }
         return null;
     }
-    // Экранные точки штриха; пусто — окно закрылось/пропало.
+    // Виден ли штрих сейчас. Есть модель воркспейсов (oxide): штрих на
+    // окне следует за окном и виден на ЕГО воркспейсе; штрих по пустому
+    // месту — только на воркспейсе, где нарисован. Нет модели (driftwm,
+    // wsCount==0) — видны все: место на ленте задают координаты холста.
+    function strokeShown(s) {
+        if (root.wsCount <= 0) return true;
+        if (s.win >= 0) {
+            var w = root.winById(s.win);
+            if (w) return !w.frame || w.frame === root.wsCurrent;
+        }
+        return !s.ws || s.ws === root.wsCurrent;
+    }
+    // Экранные точки штриха; пусто — окно закрылось и места не осталось.
     // frozen=true — активный штрих: пересчитываем по трансформации,
     // замороженной в beginStroke, а не по текущей камере. Иначе запоздавший
     // репейнт перерисовывает уже нарисованное по новой камере — линия
@@ -4762,6 +4825,9 @@ ShellRoot {
                 wx = root.strokeWinX; wy = root.strokeWinY;
             }
             else if (w) { wx = w.x; wy = w.y; }
+            // Окно закрылось/пропало: рисунок остаётся на последнем
+            // месте окна в его воркспейсе (wx/wy), а не исчезает.
+            else if (s.wx !== undefined) { wx = s.wx; wy = s.wy; }
             else return [];
         }
         var camX = frozen ? root.strokeCamX : root.camX;
@@ -4779,6 +4845,8 @@ ShellRoot {
     function beginStroke(sx, sy) {
         var w = root.winAt(sx, sy);
         root.curWin = w ? w.id : -1;
+        // Воркспейс штриха: у окна — его кадр, по пустому месту — текущий.
+        root.curWs = w ? (w.frame || root.wsCurrent) : root.wsCurrent;
         // Фиксируем систему координат на весь штрих: события камеры/окон,
         // прилетающие между движениями мыши, больше не ломают линию.
         root.strokeCamX = root.camX;
@@ -4798,6 +4866,9 @@ ShellRoot {
         var r = 28, kept = [], i, j, changed = false;
         for (i = 0; i < root.strokes.length; i++) {
             var s = root.strokes[i];
+            // Чужие воркспейсы ластик не трогает: их проекции совпадают
+            // с текущим экраном и сносили бы невидимое отсюда.
+            if (!root.strokeShown(s)) { kept.push(s); continue; }
             var pts = root.strokeScreenPts(s);
             var hit = false;
             if (pts.length === 1) {
@@ -4819,7 +4890,9 @@ ShellRoot {
     // Точка экрана → координаты штриха (окно или холст). Штрих НЕ режем на
     // куски по дороге: частичный коммит рисовался живой камерой, а хвост —
     // замороженной, и на стыке получался скачок. Один штрих = один объект.
-    function drawTo(sx, sy) {
+    // Shift: прямая от якоря к курсору (якорь — первая точка штриха, а при
+    // нажатии Shift посреди движения — последняя точка перед ним).
+    function drawTo(sx, sy, shift) {
         var w = (root.curWin >= 0) ? root.winById(root.curWin) : null;
         if (root.curWin >= 0 && !w) {
             // Окно исчезло посреди штриха — дальше рисуем по холсту.
@@ -4833,8 +4906,28 @@ ShellRoot {
         var px = (root.curWin >= 0) ? cx - root.strokeWinX : cx;
         var py = (root.curWin >= 0) ? cy - root.strokeWinY : cy;
         var pts = root.curPts;
-        var step = 3 / z;
-        if (pts.length > 0) {
+        if (pts.length === 0) {
+            pts.push([px, py]);
+            root.strokeAnchorX = px; root.strokeAnchorY = py;
+            root.strokeAnchorIdx = 0;
+            root.strokeShift = false;
+        } else if (shift && !root.strokeShift) {
+            // Shift только что нажали: якорь — последняя нарисованная
+            // точка, дальше прямая от неё к курсору.
+            root.strokeAnchorX = pts[pts.length - 1][0];
+            root.strokeAnchorY = pts[pts.length - 1][1];
+            root.strokeAnchorIdx = pts.length - 1;
+            root.strokeShift = true;
+            root.curPts = pts.slice(0, root.strokeAnchorIdx + 1);
+            root.curPts.push([px, py]);
+        } else if (shift) {
+            // Прямая: всё после якоря заменяется одним отрезком до курсора.
+            root.curPts = pts.slice(0, root.strokeAnchorIdx + 1);
+            if (px !== root.strokeAnchorX || py !== root.strokeAnchorY)
+                root.curPts.push([px, py]);
+        } else {
+            root.strokeShift = false;
+            var step = 3 / z;
             var lx = pts[pts.length - 1][0], ly = pts[pts.length - 1][1];
             var dx = px - lx, dy = py - ly;
             var d = Math.sqrt(dx * dx + dy * dy);
@@ -4851,7 +4944,7 @@ ShellRoot {
                 // точек: шаг меньше 0.35 экранного пикселя не виден.
                 pts.push([px, py]);
             }
-        } else pts.push([px, py]);
+        }
         drawCanvas.requestPaint();
     }
 
@@ -4866,6 +4959,14 @@ ShellRoot {
         // идут мимо в приложения. В режиме рисования — полный регион.
         // Свойство из нашего форка quickshell (WlrLayershell.passthrough).
         WlrLayershell.passthrough: !root.drawing
+        // Фокус клавиатуры нужен, чтобы Qt видела модификаторы событий
+        // мыши: без wl_keyboard enter/focus состояние Shift не обновляется
+        // и mouse.modifiers в MouseArea всегда 0 (прямые на Shift не
+        // работали). В режиме рисования ввод и так модальный, фокус
+        // приложению вернётся при выключении режима.
+        WlrLayershell.keyboardFocus: root.drawing
+                                     ? WlrKeyboardFocus.Exclusive
+                                     : WlrKeyboardFocus.None
         visible: root.drawing || root.strokes.length > 0
 
         Canvas {
@@ -4879,17 +4980,30 @@ ShellRoot {
                 var i, j;
                 function stroke(s, col) {
                     if (s.pts.length === 0) return;
-                    ctx.strokeStyle = col;
                     // Активный штрих живёт в замороженном зуме, готовый —
                     // в текущем: толщина должна совпадать с его точками.
-                    ctx.lineWidth = s.w * ((s.frozen ? root.strokeZoom : root.zoom) || 1);
+                    var lw = s.w * ((s.frozen ? root.strokeZoom : root.zoom) || 1);
+                    if (s.pts.length === 1) {
+                        // Точка по тапу: залитый кружок диаметром с толщину
+                        // пера, а не вырожденный в нитку отрезок.
+                        ctx.fillStyle = col;
+                        ctx.beginPath();
+                        ctx.arc(s.pts[0][0], s.pts[0][1],
+                                Math.max(2, lw / 2), 0, Math.PI * 2);
+                        ctx.fill();
+                        return;
+                    }
+                    ctx.strokeStyle = col;
+                    ctx.lineWidth = lw;
                     ctx.beginPath();
                     ctx.moveTo(s.pts[0][0], s.pts[0][1]);
                     for (j = 1; j < s.pts.length; j++) ctx.lineTo(s.pts[j][0], s.pts[j][1]);
-                    if (s.pts.length === 1) ctx.lineTo(s.pts[0][0] + 0.5, s.pts[0][1] + 0.5);
                     ctx.stroke();
                 }
                 for (i = 0; i < root.strokes.length; i++) {
+                    // Штрихи чужих воркспейсов не рисуем (привязка — см.
+                    // strokeShown); на driftwm видимы все.
+                    if (!root.strokeShown(root.strokes[i])) continue;
                     var sp = root.strokeScreenPts(root.strokes[i]);
                     if (sp.length > 0)
                         stroke({ w: root.strokes[i].w, pts: sp },
@@ -4898,7 +5012,8 @@ ShellRoot {
                 // Кольцо хитбокса ластика (r=28 = eraseAt): двойное — чёрное
                 // широкое + белое тонкое. На белом видно чёрное, на чёрном —
                 // белое, на сером — оба. QML-Rectangle так не умеет.
-                if (root.drawing && root.erasing) {
+                // Видно и в тоггл-ластике, и просто пока зажата правая кнопка.
+                if (root.drawing && (root.erasing || root.rightHeld)) {
                     ctx.save();
                     ctx.beginPath();
                     ctx.arc(root.drawX, root.drawY, 28, 0, Math.PI * 2);
@@ -4949,12 +5064,15 @@ ShellRoot {
             enabled: root.drawing
             hoverEnabled: true
             // Рисуем как человек: зажал кнопку — ведёшь, отпустил — штрих
-            // остался. Правая кнопка — ластик, не выходя из режима.
+            // остался. Тап без протяжки — точка, Shift в движении — прямая.
+            // Правая кнопка — ластик, не выходя из режима; кольцо видно,
+            // пока она зажата (rightHeld), а не только в тоггл-ластике.
             acceptedButtons: Qt.LeftButton | Qt.RightButton
             cursorShape: Qt.CrossCursor
             onPressed: function(mouse) {
                 root.drawX = mouse.x;
                 root.drawY = mouse.y;
+                if (mouse.button === Qt.RightButton) root.rightHeld = true;
                 if (root.erasing || mouse.button === Qt.RightButton)
                     root.eraseAt(mouse.x, mouse.y);
                 else
@@ -4963,9 +5081,16 @@ ShellRoot {
             onPositionChanged: function(mouse) {
                 root.drawX = mouse.x;
                 root.drawY = mouse.y;
+                // Синхронизируем флаг с реальными кнопками: отпускание
+                // могло потеряться, залипшее кольцо хуже потерянного.
+                root.rightHeld = (mouse.buttons & Qt.RightButton) !== 0;
                 var left = (mouse.buttons & Qt.LeftButton) !== 0;
                 if (root.strokeActive && left) {
-                    root.drawTo(mouse.x, mouse.y);
+                    // Shift зажат — прямая от якоря (см. drawTo).
+                    var shift = (mouse.modifiers & Qt.ShiftModifier) !== 0;
+                    root.drawDbg("shiftcheck mod=" + mouse.modifiers
+                                 + " shift=" + shift);
+                    root.drawTo(mouse.x, mouse.y, shift);
                     return;
                 }
                 // Отпускание могло потеряться (фокус/панель) — не тянем
@@ -4980,7 +5105,15 @@ ShellRoot {
                     drawCanvas.requestPaint();
             }
             onReleased: function(mouse) {
+                if (mouse.button === Qt.RightButton) {
+                    root.rightHeld = false;
+                    drawCanvas.requestPaint();
+                }
                 if (root.strokeActive) root.drawCommit();
+            }
+            onCanceled: function(mouse) {
+                root.rightHeld = false;
+                drawCanvas.requestPaint();
             }
         }
     }
