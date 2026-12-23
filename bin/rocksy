@@ -25,6 +25,8 @@
 #   rocksy player       — открыть/закрыть плеер
 #   rocksy volume       — показать/скрыть OSD громкости
 #   rocksy wallpaper    — сменить обои
+#   rocksy maximize [on|off|toggle] — maximize окна без fullscreen (Super+Alt+F;
+#                         в oxide — своё состояние, в driftwm — fit-window/toggle)
 #   rocksy lock         — заблокировать сессию
 #
 # Переменные: ROCKSY_CONFIG, ROCKSY_LOG, QUICKSHELL_BIN.
@@ -379,6 +381,15 @@ case "${1:-}" in
         # сигнал шелла называется коротко "color" (см. shell.qml)
         signal_panel color
         exit 0
+        ;;
+    maximize|max)
+        # maximize без fullscreen (Super+Alt+F): oxide понимает
+        # maximize-window on|off|toggle, driftwm — fit-window (toggle);
+        # перевод делает wm-msg.
+        [ -x "$BIN/wm-msg" ] || die "нет $BIN/wm-msg"
+        mode=${2:-toggle}
+        case "$mode" in on|off|toggle) ;; *) die "maximize: on|off|toggle" ;; esac
+        exec "$BIN/wm-msg" action maximize-window "$mode"
         ;;
     gamma)
         gamma_cmd "${2:-}"

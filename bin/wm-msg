@@ -6,6 +6,11 @@
 # oxide, иначе — в driftwm. Так одни и те же скрипты работают в обеих
 # сессиях без переключателей в конфиге.
 #
+# Имена действий тоже общие: `wm-msg action maximize-window [on|off|toggle]`
+# — это maximize без fullscreen (Super+Alt+F). В oxide есть такой IPC-экшен,
+# в driftwm он называется fit-window (toggle), поэтому для driftwm
+# переводим (лишний on/off отбрасываем — fit-window сам переключает).
+#
 # Переопределить бинарь oxide: OXIDE_BIN=/path/to/oxide wm-msg state
 
 set -u
@@ -43,4 +48,7 @@ if [ -n "$sock" ] && [ -n "$oxide_bin" ]; then
 	exec env WAYLAND_DISPLAY="$display" "$oxide_bin" msg "$@"
 fi
 
+if [ "${1:-}" = "action" ] && [ "${2:-}" = "maximize-window" ]; then
+	set -- action fit-window
+fi
 exec driftwm msg "$@"
