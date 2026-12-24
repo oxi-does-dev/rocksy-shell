@@ -97,3 +97,7 @@ rocksy status                # процесс, лог, хелперы, clipd, ga
 qmllint shell/shell.qml
 driftwm --check-config
 ```
+
+## OxiEcosystem
+
+Стиль — **Nord + No-round** (`oxi-does-dev/OxiEcosystem`, DESIGN.md там же): палитра Nord, радиусы 0. См. OxiEcosystem/README.md в Projex для карты экосистемы (oxide ↔ rocksy-shell ↔ openschool ↔ xiboard).

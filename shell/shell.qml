@@ -59,7 +59,7 @@ ShellRoot {
     readonly property var wsBarStyle: ({
         cellWidth: 18,
         cellHeight: 18,
-        cellRadius: 4,
+        cellRadius: 0,
         cellSpacing: 3,
         borderWidth: 1,
         hitHeight: 36,
@@ -441,13 +441,13 @@ ShellRoot {
         }
         if (hit("telegram")) return { fg: "#88C0D0", grad: "#5988C0D0" };
         if (hit("chrom") || hit("brave")) return { fg: "#81A1C1", grad: "#5981A1C1" };
-        if (hit("discord")) return { fg: "#5662F6", grad: "#595662F6" };
-        if (hit("firefox")) return { fg: "#FF8A5C", grad: "#59FF8A5C" };
-        if (hit("zed")) return { fg: "#93A0B4", grad: "#5993A0B4" };
-        if (hit("zen")) return { fg: "#D9A07A", grad: "#59D9A07A" };
-        if (hit("happ")) return { fg: "#C792EA", grad: "#59C792EA" };
-        if (hit("steam")) return { fg: "#5B7FA6", grad: "#595B7FA6" };
-        if (hit("oneclient") || hit("minecraft")) return { fg: "#91BD59", grad: "#5991BD59" };
+        if (hit("discord")) return { fg: "#5E81AC", grad: "#595E81AC" };
+        if (hit("firefox")) return { fg: "#D08770", grad: "#59D08770" };
+        if (hit("zed")) return { fg: "#AEB8C8", grad: "#59AEB8C8" };
+        if (hit("zen")) return { fg: "#EBCB8B", grad: "#59EBCB8B" };
+        if (hit("happ")) return { fg: "#B48EAD", grad: "#59B48EAD" };
+        if (hit("steam")) return { fg: "#8FBCBB", grad: "#598FBCBB" };
+        if (hit("oneclient") || hit("minecraft")) return { fg: "#A3BE8C", grad: "#59A3BE8C" };
         return { fg: root.text, grad: "transparent" };
     }
 
@@ -1371,7 +1371,7 @@ ShellRoot {
                             required property var modelData
                             width: modelData.count > 1 ? 10 : 6
                             height: 6
-                            radius: 3
+                            radius: 0
                             color: modelData.focused ? root.accent : root.dim
                             MouseArea {
                                 anchors.fill: parent
@@ -1503,7 +1503,7 @@ ShellRoot {
                                 : (root.timerRunning ? root.accent : root.dim)
                             Rectangle {
                                 x: 1; y: 1; width: 10; height: 10
-                                radius: 5
+                                radius: 0
                                 color: "transparent"
                                 border.width: 1; border.color: parent.tone
                             }
@@ -2784,9 +2784,9 @@ ShellRoot {
                         y: 4
                         x: 34 + index * 22
                         width: 20; height: 26
-                        radius: 4
+                        radius: 0
                         color: root.powerPending === pact
-                               ? "#339993B2" : "transparent"
+                               ? "#3388C0D0" : "transparent"
                         border.width: root.powerPending === pact ? 1 : 0
                         border.color: "#889993B2"
                         Text {
@@ -3991,7 +3991,7 @@ ShellRoot {
                             y: 1
                             width: 10
                             height: 10
-                            radius: 5
+                            radius: 0
                             color: root.accent
                             border.width: 1
                             border.color: root.text
@@ -5339,7 +5339,7 @@ ShellRoot {
                                         y: 22
                                         width: parent.width - 16
                                         text: modelData.d
-                                        color: "#93A1B5"
+                                        color: "#AEB8C8"
                                         font.family: root.fontPixel
                                         font.pixelSize: 10
                                         font.italic: true
