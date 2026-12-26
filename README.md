@@ -98,6 +98,10 @@ qmllint shell/shell.qml
 driftwm --check-config
 ```
 
-## OxiEcosystem
+## Экосистема Oxi
 
-Стиль — **Nord + No-round** (`oxi-does-dev/OxiEcosystem`, DESIGN.md там же): палитра Nord, радиусы 0. См. OxiEcosystem/README.md в Projex для карты экосистемы (oxide ↔ rocksy-shell ↔ openschool ↔ xiboard).
+Стиль — **Nord + No-round**: палитра Nord, радиусы 0. Карта экосистемы и
+общие соглашения — в репозитории [oxi](https://github.com/oxi-does-dev/oxi).
+Соседние проекты: [oxide](https://github.com/oxi-does-dev/oxide),
+[OpenSchool](https://github.com/oxi-does-dev/openschool),
+[xiboard](https://github.com/oxi-does-dev/xiboard).
