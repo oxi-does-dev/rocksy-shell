@@ -50,6 +50,8 @@ struct output {
     struct wl_output *wl_output;
     struct zwlr_gamma_control_v1 *control;
     uint32_t gamma_size;
+    uint32_t failed_size;
+    int control_failed;
 };
 
 static struct wl_display *display;
@@ -185,7 +187,17 @@ static void gamma_size(void *data, struct zwlr_gamma_control_v1 *control, uint32
 static void gamma_failed(void *data, struct zwlr_gamma_control_v1 *control) {
     (void)control;
     struct output *output = data;
-    fprintf(stderr, "roksi-gamma: output %u rejected the gamma ramp\n", output->name);
+    fprintf(stderr, "roksi-gamma: output %u rejected the gamma ramp (size=%u)\n",
+            output->name, output->gamma_size);
+    /* The ramp size we cached may be stale (compositor sent gamma_size
+     * before the backend populated the real LUT size, e.g. daemon started
+     * during session startup). Recreate the control once per size so a
+     * fresh gamma_size event arrives; the main loop does the destroy after
+     * dispatch returns. If the same size fails again, leave it alone. */
+    if (output->gamma_size != output->failed_size) {
+        output->failed_size = output->gamma_size;
+        output->control_failed = 1;
+    }
 }
 
 static const struct zwlr_gamma_control_v1_listener gamma_listener = {
@@ -402,6 +414,22 @@ static int run_daemon(void) {
                 fprintf(stderr, "roksi-gamma: dispatch: %s\n", strerror(errno));
                 break;
             }
+        }
+        {
+            struct output *output;
+            int recreated = 0;
+            wl_list_for_each(output, &outputs, link) {
+                if (!output->control_failed) continue;
+                output->control_failed = 0;
+                if (output->control != NULL) {
+                    zwlr_gamma_control_v1_destroy(output->control);
+                    output->control = NULL;
+                }
+                output->gamma_size = 0;
+                add_control(output);
+                recreated = 1;
+            }
+            if (recreated) wl_display_flush(display);
         }
     }
 
