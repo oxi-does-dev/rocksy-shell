@@ -373,8 +373,8 @@ ShellRoot {
     function playPos() { return root.mprisPlayer ? root.mprisPlayer.position : 0; }
     function playLen() { return root.mprisPlayer ? root.mprisPlayer.length : 0; }
     function playFrac() {
-        var l = root.playLen();
-        return l > 0 ? Math.max(0, Math.min(1, root.playPos() / l)) : 0;
+        var l = root.playerLen();
+        return l > 0 ? Math.max(0, Math.min(1, root.playerPos() / l)) : 0;
     }
 
     // Живое чтение позиции плеера (см. выше про positionChanged).
@@ -389,7 +389,7 @@ ShellRoot {
     }
     Timer {
         interval: 1000
-        running: root.playerOpen && root.mprisPlayer !== null
+        running: (root.playerOpen || root.dashOpen) && root.mprisPlayer !== null
         repeat: true
         triggeredOnStart: true
         onTriggered: root.playerTick++
@@ -2668,14 +2668,14 @@ ShellRoot {
                         enabled: root.mprisPlayer !== null && root.playLen() > 0
                         cursorShape: Qt.PointingHandCursor
                         onClicked: function(m) {
-                            if (root.mprisPlayer) root.mprisPlayer.position = root.playLen() * (m.x / width);
+                            if (root.mprisPlayer) { root.mprisPlayer.position = root.playLen() * (m.x / width); root.playerTick++; }
                         }
                     }
                 }
                 Text {
                     x: 18; y: 104
                     visible: root.mprisPlayer !== null
-                    text: root.mprisPlayer ? root.dashPos(root.playPos()) : ""
+                    text: root.mprisPlayer ? root.fmtTime(root.playerPos()) : ""
                     color: root.dim
                     font.family: root.fontPixel
                     font.pixelSize: 7
@@ -2683,7 +2683,7 @@ ShellRoot {
                 Text {
                     x: 0; y: 104; width: 306; horizontalAlignment: Text.AlignRight
                     visible: root.mprisPlayer !== null
-                    text: root.mprisPlayer ? root.dashPos(root.playLen()) : ""
+                    text: root.mprisPlayer ? root.fmtTime(root.playerLen()) : ""
                     color: root.dim
                     font.family: root.fontPixel
                     font.pixelSize: 7
